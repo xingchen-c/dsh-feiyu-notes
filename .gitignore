@@ -1,0 +1,48 @@
+# 开发环境与临时产物
+.refs/
+node_modules/
+.pnpm-store/
+dist/
+*.tsbuildinfo
+.verify-*
+*.verify-*
+验证*/
+.debug/
+*.log
+*.bak
+*.bak-*
+*.tmp-*
+.*.mjs
+开肥鱼日记插件.txt
+上架投稿.yml
+.env
+.env.*
+!.env.example
+
+# 本机档案、导出包和备份；即使 dataDir 指向子目录也不要提交
+.dsh/
+diary/
+*.jsonl
+*.dshpack
+*.dshpack.enc
+manifest.json
+relationship.json
+lexicon.json
+persona.md
+手记.md
+日记.md
+index.sqlite
+
+# 本地研究资料、一次性工具和配套用例
+/docs/上游说明-*.md
+/docs/功能盘点与迭代规划.md
+/tools/asar-extract.mjs
+/tools/tidy-archive.mjs
+/test/tidy.test.mjs
+
+# 编辑器与系统文件
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

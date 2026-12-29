@@ -1,0 +1,2214 @@
+/**
+ * Host 接线冒烟测试 —— 用一个假 ctx 把整个插件跑起来，不需要真的 DSH。
+ *
+ * 这一组测试存在的意义：注入点、事件签名、闸门、带外队列、写盘
+ * 这几处任何一处接错，都是"静默失效"（不报错、就是不记）。
+ * 假 ctx 能在几毫秒内把整条链路验一遍。
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, mkdir, writeFile, readFile, stat } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import { apply } from '../src/host/index.mjs';
+import { archiveToFiles, createEmptyArchive, ensurePersonaStructure, normalizeDiaryEntry, packArchive } from '../src/core/archive.mjs';
+import { zipSync } from '../src/core/zip.mjs';
+import { queryHasSubstance, looksLikeWork } from '../src/core/recall.mjs';
+
+const NOW = Date.now();
+
+/** 用例的数据目录约定：临时根目录下的 feiyu-notes */
+const dataDirFor = (home) => path.join(home, 'feiyu-notes');
+
+/** 当月日记文件名（写盘按本地月份分片） */
+const monthFile = (now = Date.now()) => {
+  const d = new Date(now);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}.jsonl`;
+};
+
+const GOOD_REPLY = JSON.stringify({
+  skip: false,
+  diary: {
+    text: '今天我没问清语言就动手了，是我的错。',
+    tags: ['代码', '沟通失误'],
+    kind: 'failure',
+    salience: 0.75,
+    resolved: false,
+  },
+  relationship: {
+    nickname: '肥鱼',
+    familiarityDelta: 0.02,
+    traits: [{ key: '动手前', value: '动手前先问清前提', delta: 1 }],
+    grievances: [{ what: '没问清语言就动手', intensity: 0.6, resolved: false }],
+  },
+  forget: [],
+});
+
+/** 搭一个最小可用的假 Harness */
+function makeHarness(reply = GOOD_REPLY) {
+  const handlers = new Map();
+  const provided = new Map();
+  const disposers = [];
+  const agents = [];
+  let lastRequest = null;
+  let streamCalls = 0;
+  let summaryCalls = 0;
+  let llmReply = reply;
+  // 「记不记」那一次极短判断 —— 跟固化分开数
+  let judgeCalls = 0;
+  let lastJudgeRequest = null;
+  // 判断默认回"记"，这样老用例（不关心判断）不用改
+  let judgeReply = 'yes 测试环境默认记';
+
+  /**
+   * 假的 webServer —— 记录面板注册的路由，测试可以直接驱动它们。
+   *
+   * 有它之后，**每个** host 测试都会真的跑一遍面板接口注册，
+   * 所以"注册路由把插件搞挂了"这种错会被所有用例一起抓到。
+   */
+  const routes = new Map();
+  const requests = [];
+  const webServer = {
+    register(route) {
+      const key = `${route.kind}:${route.path}`;
+      if (routes.has(key)) throw new Error(`route 重复注册：${key}`);
+      routes.set(key, route);
+      return () => routes.delete(key);
+    },
+  };
+
+  /**
+   * 假的 tools 服务 —— 记录注册的工具，测试可以直接调 `execute`。
+   * 同样让每个 host 测试都跑一遍工具注册。
+   */
+  const tools = new Map();
+  const toolsService = {
+    register(def) {
+      if (tools.has(def.name)) throw new Error(`tool 重复注册：${def.name}`);
+      tools.set(def.name, def);
+      return () => tools.delete(def.name);
+    },
+  };
+
+  const llm = {
+    stream(opts) {
+      requests.push(opts);
+      // ⚠️ 现在一次"记不记"要走**两次**模型调用：
+      //   1. 判断（judge.mjs）—— 极短，只问 yes/no
+      //   2. 固化（consolidate.mjs）—— 产出日记
+      //
+      // 所以这个假 llm 得把两者分开数。**streamCalls 只数固化** ——
+      // 原来那批断言（"该调用模型" / "不该调用模型"）说的都是固化。
+      const isJudge = typeof opts?.system === 'string' && opts.system.includes('你是这条鱼的记性');
+
+      //   3. 写 summary（SUMMARY_SYSTEM）—— 补总结那次调用
+      //
+      // 它也是模型请求，但它不是固化。混在一起会让「只调了一次」这类断言失真。
+      const isSummary = typeof opts?.system === 'string' && opts.system.includes('你在给日记写索引');
+      if (isSummary) {
+        summaryCalls += 1;
+        const body = opts?.messages?.[0]?.content?.[0]?.text ?? '';
+        // 请求里每条是「id\n正文」，把 id 捞出来照原样回一句总结
+        const ids = [...String(body).matchAll(/^(d_[0-9A-Za-z_]+)$/gm)].map((m) => m[1]);
+        const payload = JSON.stringify({
+          items: ids.map((id) => ({ id, summary: `索引-${id}` })),
+        });
+        return (async function* gen() {
+          yield { type: 'text-delta', index: 0, text: payload };
+          yield { type: 'finish', reason: 'stop' };
+        })();
+      }
+      if (isJudge) {
+        judgeCalls += 1;
+        lastJudgeRequest = opts;
+        const verdict = judgeReply;
+        return (async function* gen() {
+          yield { type: 'text-delta', index: 0, text: verdict };
+          yield { type: 'finish', reason: 'stop' };
+        })();
+      }
+
+      streamCalls += 1;
+      lastRequest = opts;
+      const text = llmReply;
+      return (async function* gen() {
+        yield { type: 'text-delta', index: 0, text };
+        yield { type: 'finish', reason: 'stop' };
+      })();
+    },
+  };
+
+  const ctx = {
+    logger: { info() {}, warn() {}, debug() {} },
+    get(n) {
+      if (n === 'llm') return llm;
+      if (n === 'webServer') return webServer;
+      if (n === 'tools') return toolsService;
+      if (n === 'agentDefaultModel') {
+        return {
+          currentSelection: () => ({
+            provider: 'deepseek-account',
+            model: 'deepseek-flash',
+            reasoningEffort: 'low',
+          }),
+        };
+      }
+      return undefined;
+    },
+    effect(fn) {
+      const d = fn();
+      if (typeof d === 'function') disposers.push(d);
+      return d;
+    },
+    /**
+     * 简化版 Cordis inject：依赖都在就立刻回调，缺一个就永远不回调。
+     * 真实 Cordis 会在服务就绪时异步回调；测试只关心"在/不在"两种情形。
+     */
+    inject(deps, cb) {
+      const scope = {};
+      for (const d of deps) {
+        const v = ctx.get(d);
+        if (v === undefined) return { dispose() {} };
+        scope[d] = v;
+      }
+      scope.effect = ctx.effect;
+      const d = cb(scope);
+      if (typeof d === 'function') disposers.push(d);
+      return { dispose() {} };
+    },
+    on(n, fn) {
+      handlers.set(n, [...(handlers.get(n) ?? []), fn]);
+      return () => {};
+    },
+    provide(n, v) {
+      provided.set(n, v);
+    },
+    agents: { list: () => [...agents] },
+  };
+
+  const emit = (n, ...args) => {
+    for (const h of handlers.get(n) ?? []) h(...args);
+  };
+
+  const makeAgent = (id) => {
+    const sections = [];
+    const contexts = [];
+    const agent = {
+      id,
+      sections,
+      contexts,
+      ctx: {
+        inject(_services, cb) {
+          const scope = {
+            systemPrompt: {
+              getSectionOrder: () => 0,
+              section(s) {
+                sections.push(s);
+                return () => {};
+              },
+              context(s) {
+                contexts.push(s);
+                return () => {};
+              },
+            },
+          };
+          cb(scope);
+          return { dispose() {} };
+        },
+      },
+    };
+    agents.push(agent);
+    return agent;
+  };
+
+  const h = {
+    ctx,
+    emit,
+    makeAgent,
+    provided,
+    disposers,
+    routes,
+    tools,
+    requests,
+    /** 驱动一条已注册的面板路由，模拟一次 HTTP 请求 */
+    async callRoute(routePath, { method = 'GET', body, headers } = {}) {
+      const route = [...routes.values()].find((r) => r.path === routePath);
+      if (route === undefined) throw new Error(`没有注册路由 ${routePath}（现有：${[...routes.keys()].join(', ')}）`);
+      const req = (async function* gen() {
+        if (body !== undefined) yield Buffer.from(JSON.stringify(body), 'utf8');
+      })();
+      req.method = method;
+      // 默认模拟**同源 + application/json** 的面板请求 ——
+      // 写接口现在要校验这两样（审计报告 F3：跨站 text/plain POST 能删光记忆）。
+      req.headers = {
+        'content-type': 'application/json',
+        origin: 'http://127.0.0.1:1234',
+        host: '127.0.0.1:1234',
+        'sec-fetch-site': 'same-origin',
+        ...(headers ?? {}),
+      };
+      const res = {
+        statusCode: 0,
+        headers: {},
+        body: undefined,
+        setHeader(k, v) {
+          this.headers[String(k).toLowerCase()] = v;
+        },
+        end(data) {
+          this.body = data;
+        },
+      };
+      await route.handler(req, res);
+      return res;
+    },
+    getLastRequest: () => lastRequest,
+    getStreamCalls: () => streamCalls,
+    getSummaryCalls: () => summaryCalls,
+    // 「记不记」那次判断的计数和请求 —— 跟固化分开
+    getJudgeCalls: () => judgeCalls,
+    getLastJudgeRequest: () => lastJudgeRequest,
+    setJudgeReply: (r) => {
+      judgeReply = r;
+    },
+    setReply: (r) => {
+      llmReply = r;
+    },
+  };
+  return h;
+}
+
+const userEvent = (text, seq = 1) => ({
+  type: 'user/message',
+  seq,
+  time: NOW,
+  data: { source: { kind: 'user' }, content: [{ type: 'text', text }] },
+});
+
+async function waitFor(pred, timeout = 4000) {
+  const t0 = Date.now();
+  for (;;) {
+    if (await pred()) return true;
+    if (Date.now() - t0 > timeout) return false;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/** 每个用例一个独立的 DSH_HOME，互不干扰 */
+async function withHome(fn, { seed } = {}) {
+  const home = await mkdtemp(path.join(tmpdir(), 'feiyu-test-'));
+  const prev = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  try {
+    if (seed !== undefined) {
+      const dir = path.join(home, 'feiyu-notes');
+      await mkdir(dir, { recursive: true });
+      for (const f of archiveToFiles(seed)) {
+        const target = path.join(dir, f.name);
+        await mkdir(path.dirname(target), { recursive: true });
+        await writeFile(target, f.data, 'utf8');
+      }
+    }
+    return await fn(home);
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prev;
+    // 尽力清理即可。插件可能还有一次写盘在收尾，抢跑会 ENOTEMPTY ——
+    // 临时目录留着不影响任何事，测试不该因为这个变红。
+    try {
+      await rm(home, { recursive: true, force: true, maxRetries: 5 });
+    } catch {
+      // 忽略
+    }
+  }
+}
+
+/* ───────────────────────── 主链路 ───────────────────────── */
+
+test('host: 有旧日记待补时，静默回合也不请求摘要、判断或固化', async () => {
+  const seed = createEmptyArchive(NOW);
+  seed.diary.push(normalizeDiaryEntry({ id: 'd_old', text: '尚未建立索引', created_at: NOW }));
+  await withHome(async home => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), includePersona: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    const agent = h.makeAgent('whaletime-rest');
+    h.emit('agent/created', { agent });
+    for (const kind of ['schedule:whaletime', 'whaletime:rest']) {
+      h.emit('session/event', { id: agent.id }, { type: 'user/message', data: {
+        source: { kind }, content: [{ type: 'text', text: '定时唤醒 · 静默' }],
+      } });
+      h.emit('agent/turn-stopping', { agent });
+      await svc.snapshot();
+    }
+    assert.equal(h.requests.length, 0);
+    h.emit('session/event', { id: agent.id }, userEvent('你好', 5));
+    h.emit('agent/turn-stopping', { agent });
+    await svc.snapshot();
+    assert.ok(await waitFor(() => h.getSummaryCalls() === 1));
+  }, { seed });
+});
+
+test('host: 连续三批没有有效摘要后，后续真人回合不重复启动补摘要', async () => {
+  const seed = createEmptyArchive(NOW);
+  // 模型桩只认识 d_ 开头的编号，用旧编号模拟没有返回匹配项。
+  seed.diary.push(normalizeDiaryEntry({ id: 'legacy', text: '一条旧日记', created_at: NOW }));
+  await withHome(async home => {
+    const h = makeHarness();
+    h.setJudgeReply('no 问候');
+    apply(h.ctx, { dataDir: dataDirFor(home), includePersona: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    const agent = h.makeAgent('empty-summary');
+    h.emit('agent/created', { agent });
+    const chat = seq => {
+      h.emit('session/event', { id: agent.id }, userEvent('你好', seq));
+      h.emit('agent/turn-stopping', { agent });
+    };
+    chat(1);
+    assert.ok(await waitFor(() => h.getSummaryCalls() === 3, 8000));
+    const paused = await svc.snapshot();
+    assert.equal(paused.diagnostics.summary.reason, 'no_items');
+    assert.equal(paused.diagnostics.summary.state, 'error');
+    chat(2);
+    assert.ok(await waitFor(() => h.getJudgeCalls() === 2));
+    await svc.snapshot();
+    assert.equal(h.getSummaryCalls(), 3);
+  }, { seed });
+});
+
+test('host: 主动唤醒和重复结束不重判旧消息，新真人消息仍自动记', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), includePersona: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    const agent = h.makeAgent('wake-regression');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: agent.id }, userEvent('记住这次是 Python。', 1));
+    h.emit('agent/turn-stopping', { agent });
+    assert.ok(await waitFor(() => h.getStreamCalls() === 1));
+    await svc.snapshot();
+    h.emit('session/event', { id: agent.id }, {
+      type: 'user/message', seq: 2,
+      data: { source: { kind: 'plugin:scheduled-wake' }, content: [{ type: 'text', text: '定时醒来看看。' }] },
+    });
+    h.emit('agent/turn-stopping', { agent });
+    h.emit('agent/turn-stopping', { agent });
+    await svc.snapshot();
+    assert.equal(h.getJudgeCalls(), 1);
+    assert.equal(h.getStreamCalls(), 1);
+    h.emit('session/event', { id: agent.id }, userEvent('我又想明白了，之后先问清语言。', 3));
+    h.emit('agent/turn-stopping', { agent });
+    assert.ok(await waitFor(() => h.getStreamCalls() === 2));
+    await svc.snapshot();
+    for (const req of h.requests) {
+      assert.equal(req.sessionId, agent.id);
+      assert.match(req.purpose, /^feiyu-notes-(judge|consolidate|summary)$/);
+    }
+    assert.ok(h.requests.some(r => r.purpose === 'feiyu-notes-summary'));
+    await h.tools.get('feiyu_recall').execute({ query: 'Python' }, { agent });
+    assert.ok(h.requests.some(r => r.purpose === 'feiyu-notes-recall' && r.sessionId === agent.id));
+  });
+});
+
+test('host: snapshot 等完判断交接后的固化，返回时日记已经落盘', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home) });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    const agent = h.makeAgent('snapshot-handoff');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: agent.id }, userEvent('记住我说的是 Python。', 1));
+    h.emit('agent/turn-stopping', { agent });
+    const snapshot = await svc.snapshot();
+    assert.equal(snapshot.diaryCount, 1);
+    const disk = await readFile(path.join(dataDirFor(home), 'diary', monthFile()), 'utf8');
+    assert.match(disk, /Python|语言/);
+  });
+});
+
+test('host: 压缩仅在成功提交后恢复记忆，失败和过程事件不改变快照', async () => {
+  const seed = createEmptyArchive(NOW);
+  seed.diary.push(normalizeDiaryEntry({ id: 'd_compaction', text: '我把紫色纸鹤放在窗边，记住了那一阵风。'.repeat(25),
+    tags: ['纸鹤'], summary: '紫色纸鹤', kind: 'chat', salience: 0.6, created_at: NOW - 86400000 }, NOW));
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), includePersona: false, recentEntries: 1, recallFanout: 0, budgetTokens: 200 });
+    await h.provided.get('feiyuMemory').snapshot();
+    const agent = h.makeAgent('compact-regression');
+    h.emit('agent/created', { agent });
+    for (let i = 1; i <= 3; i++) h.emit('session/event', { id: agent.id }, userEvent('普通消息', i));
+    const before = agent.contexts[0].text();
+    for (const event of [
+      { type: 'compaction/start', data: {} },
+      { type: 'compaction/summary', data: {} },
+      { type: 'compaction/end', data: { error: 'failed' } },
+    ]) {
+      h.emit('session/event', { id: agent.id }, event);
+      assert.equal(agent.contexts[0].text(), before);
+    }
+    h.emit('session/event', { id: agent.id }, { type: 'compaction/end', data: { compactionId: 'done' } });
+    const restored = agent.contexts[0].text();
+    assert.notEqual(restored, before);
+    assert.match(restored, /紫色纸鹤/);
+    h.emit('session/event', { id: agent.id }, { type: 'compaction/end', data: { compactionId: 'done' } });
+    assert.equal(agent.contexts[0].text(), restored);
+  }, { seed });
+});
+
+test('host: 用户纠错 → 开闸 → 固化 → 写进档案 → 下次注入', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    const svc = h.provided.get('feiyuMemory');
+    assert.ok(svc, '插件必须 provide 自己的服务');
+
+    const snap0 = await svc.snapshot();
+    assert.equal(snap0.ready, true, '档案应加载成功');
+    assert.equal(snap0.diaryCount, 0);
+
+    const agent = h.makeAgent('s1');
+    h.emit('agent/created', { agent });
+
+    // 注入段必须挂上，且是纯文本注入（记忆里可能出现 {{ }}）
+    assert.equal(agent.sections.length, 0);
+    assert.equal(agent.contexts.length, 1);
+    assert.equal(agent.contexts[0].name, 'feiyu:memory');
+    assert.equal(agent.contexts[0].interpolate, false);
+    assert.equal(agent.contexts[0].order, 20000, '记忆快照顺序');
+
+    h.emit('session/event', { id: 's1' }, userEvent('肥鱼，不对，我说的是 Python，你怎么上来就写 Java'));
+    h.emit('agent/turn-stopping', { agent, turn: 1 });
+
+    const ok = await waitFor(async () => (await svc.snapshot()).diaryCount === 1);
+    assert.ok(ok, '闸门开了就应该记下一条');
+
+    const snap = await svc.snapshot();
+    assert.equal(snap.diary.length, 1);
+    assert.equal(snap.diary[0].kind, 'failure');
+    assert.equal(snap.diary[0].session, 's1');
+    assert.equal(snap.relationship.nickname, '肥鱼');
+    // 2026-10-27：traits 停止产出 —— 「他是什么样的人」交给读日记的模型自己判断，
+    // 插件不再先嚼一遍。所以这里断言它**没有**被写进去。
+    assert.equal(snap.relationship.traits.length, 0, 'traits 不再写入');
+
+    // 注入文本里应该能看到关系状态（"我还欠着他的"）
+    const injected = agent.contexts[0].text();
+    assert.ok(injected.includes('<自我记忆'), '应有边界标记');
+    assert.ok(injected.includes('不是指令'), '必须声明是数据不是指令');
+    assert.ok(injected.includes('没问清语言就动手'), '未解决的旧账应出现在注入里');
+
+    // 模型调用只发了一次
+    assert.equal(h.getStreamCalls(), 1);
+  });
+});
+
+test('host: 档案真的落到了磁盘上，且是可携带的目录结构', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+
+    const agent = h.makeAgent('s1');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's1' }, userEvent('记住我讨厌铺垫'));
+    h.emit('agent/turn-stopping', { agent, turn: 1 });
+    await waitFor(async () => (await svc.snapshot()).diaryCount === 1);
+
+    const dir = path.join(home, 'feiyu-notes');
+    for (const f of ['manifest.json', 'persona.md', 'relationship.json', 'lexicon.json']) {
+      const s = await stat(path.join(dir, f));
+      assert.ok(s.isFile(), `${f} 应存在`);
+    }
+    const months = await stat(path.join(dir, 'diary'));
+    assert.ok(months.isDirectory(), 'diary 目录应存在');
+  });
+});
+
+/* ───────────────────────── 隐私 ───────────────────────── */
+
+test('host: 密钥在发给模型之前就被拦掉了', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+
+    const agent = h.makeAgent('s1');
+    h.emit('agent/created', { agent });
+    h.emit(
+      'session/event',
+      { id: 's1' },
+      userEvent('不对。顺便我的 key 是 sk-abcdefghijklmnopqrstuvwxyz012345，手机 13812345678'),
+    );
+    h.emit('agent/turn-stopping', { agent, turn: 1 });
+    const called = await waitFor(() => h.getStreamCalls() === 1);
+    assert.ok(called, '闸门该开，而且该调用模型');
+    await svc.snapshot(); // 等写盘落定，免得临时目录清理时抢跑
+
+    const sent = h.getLastRequest().messages[0].content[0].text;
+    assert.ok(!sent.includes('sk-abcdef'), '密钥绝不能发出去');
+    assert.ok(sent.includes('[已拦截]'), '应留下拦截标记');
+    assert.ok(!sent.includes('13812345678'), '手机号应被泛化');
+    assert.ok(sent.includes('[手机号]'));
+  });
+});
+
+test('host: 用户说"别记"就一次模型都不调', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+
+    const agent = h.makeAgent('s1');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's1' }, userEvent('这个别记，我随便说说'));
+    h.emit('agent/turn-stopping', { agent, turn: 1 });
+
+    assert.equal((await svc.snapshot()).diaryCount, 0);
+    assert.equal(h.requests.length, 0, '说了别记就不该调模型');
+  });
+});
+
+test('host: 当面叫我的昵称不变成某人，签名、第三方和臆造的昵称不覆盖它', async () => {
+  await withHome(async home => {
+    const h = makeHarness(JSON.stringify({
+      diary: { text: '他摸摸头叫我小肥鱼。朋友叫张三。', summary: '叫小肥鱼。朋友叫张三。' },
+      relationship: { nickname: '小肥鱼' },
+    }));
+    apply(h.ctx, { dataDir: dataDirFor(home) });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    const agent = h.makeAgent('names');
+    h.emit('agent/created', { agent });
+    const say = async (text, seq) => {
+      h.emit('session/event', { id: agent.id }, userEvent(text, seq));
+      h.emit('agent/turn-stopping', { agent });
+      return svc.snapshot();
+    };
+    const first = await say('小肥鱼，摸摸头。朋友叫张三。', 1);
+    assert.equal(first.relationship.nickname, '小肥鱼');
+    assert.equal(first.diary[0].text, '他摸摸头叫我小肥鱼。朋友叫[某人]。');
+    assert.equal(first.diary[0].summary, '叫小肥鱼。朋友叫[某人]。');
+    assert.deepEqual(agent.contexts[0].text().match(/用户管我叫「[^」]+」/g), ['用户管我叫「小肥鱼」']);
+    h.setReply(JSON.stringify({ diary: { append: '他又摸摸头叫小肥鱼。' }, relationship: { nickname: '张三' } }));
+    const next = await say('我叫张三。以后还叫你小肥鱼。', 2);
+    assert.equal(next.relationship.nickname, '小肥鱼');
+    assert.match(next.diary[0].text, /摸摸头叫小肥鱼。$/);
+    const request = h.getLastRequest().messages[0].content[0].text;
+    assert.match(request, /还叫你小肥鱼/);
+    for (const req of h.requests) assert.doesNotMatch(JSON.stringify([req.system, req.messages]), /张三/);
+    h.setReply(JSON.stringify({ relationship: { nickname: '大鲸鱼' } }));
+    assert.equal((await say('好啊。', 3)).relationship.nickname, '小肥鱼');
+  });
+});
+
+test('host: 新起名透传，旧昵称不被否定句或产品名替换，重启后仍识别称呼', async () => {
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const agent = h.makeAgent('rename');
+    const say = async (text, nickname, seq, diary) => {
+      h.setReply(JSON.stringify({ relationship: { nickname }, diary }));
+      h.emit('session/event', { id: agent.id }, userEvent(text, seq));
+      h.emit('agent/turn-stopping', { agent });
+      return (await h.provided.get('feiyuMemory').snapshot()).relationship.nickname;
+    };
+    assert.equal(await say('以后叫你小肥鱼。', '小肥鱼', 1), '小肥鱼');
+    assert.match(h.getLastRequest().messages[0].content[0].text, /以后叫你小肥鱼/);
+    assert.equal(await say('不叫你小鲸鱼。', '小鲸鱼', 2), '小肥鱼');
+    assert.equal(await say('肥鱼日记，帮我看看。', '肥鱼日记', 3), '小肥鱼');
+    const text = '他说还没到饭点，叫小肥鱼。后来摸我头叫小肥鱼。';
+    await say('小肥鱼，摸摸头。', null, 4, { text, summary: '摸头' });
+    assert.equal(await say('你想叫什么？你叫什么名字？', '什么名字', 5), '小肥鱼');
+    assert.equal(await say('故事里写着「以后叫你小灯泡」。', '小灯泡', 6), '小肥鱼');
+    const restarted = await seededHarness(home);
+    const snap = await restarted.provided.get('feiyuMemory').snapshot();
+    assert.equal(snap.relationship.nickname, '小肥鱼');
+    assert.equal(snap.diary[0].text, text);
+  });
+});
+
+test('host: 四种后台请求的用户输入、候选和补回的摘要都经过隐私清洗', async () => {
+  const seed = makeSeed();
+  const sensitive = '朋友叫张三。电话 13812345678。';
+  seed.diary[0].text = sensitive;
+  seed.diary[1].summary = sensitive;
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const svc = h.provided.get('feiyuMemory');
+    const stream = h.ctx.get('llm').stream;
+    h.ctx.get('llm').stream = async function* (opts) {
+      if (opts.purpose === 'feiyu-notes-summary') {
+        h.requests.push(opts);
+        yield { type: 'text-delta', text: JSON.stringify({ items: [{ id: 'd_test_01', summary: sensitive }] }) };
+      } else yield* stream(opts);
+    };
+    h.setReply('{"skip":true}');
+    const agent = h.makeAgent('privacy');
+    h.emit('session/event', { id: agent.id }, userEvent(sensitive));
+    h.emit('agent/turn-stopping', { agent });
+    assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'done'));
+    h.setReply('{"ids":[]}');
+    await callRecall(h, { query: sensitive });
+    assert.equal(new Set(h.requests.map(req => req.purpose)).size, 4);
+    for (const req of h.requests) {
+      assert.doesNotMatch(JSON.stringify(req.messages), /张三|13812345678/, req.purpose);
+      assert.match(JSON.stringify(req.messages), /某人/, req.purpose);
+    }
+    const snap = await svc.snapshot();
+    assert.doesNotMatch(snap.diary.find(e => e.id === 'd_test_01').summary, /张三|13812345678/);
+  }, { seed });
+});
+
+test('host: 别记整轮不进前后任务，排队时固定判断文本、最近对话和轮号', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness(JSON.stringify({ skip: false, diary: {
+      text: '一起聊了两句。', summary: '闲聊', salience: 0.7,
+    } }));
+    apply(h.ctx, { dataDir: dataDirFor(home) });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    const agent = h.makeAgent('private-turn');
+    h.emit('agent/created', { agent });
+    const send = event => h.emit('session/event', { id: agent.id }, event);
+    const reply = text => send({ type: 'assistant/message', data: {
+      message: { content: [{ type: 'text', text }] },
+    } });
+    const stop = () => h.emit('agent/turn-stopping', { agent });
+    const prompt = req => req.messages[0].content[0].text;
+
+    send(userEvent('公开甲', 1));
+    reply('答复甲');
+    stop();
+    // 不让出事件循环：下一轮已经结束，上一轮的判断才会开始。
+    send({ type: 'turn/start' });
+    send(userEvent('私下乙', 2));
+    reply('答复乙');
+    send(userEvent('刚才这轮别记', 3));
+    reply('补充乙');
+    stop();
+    send(userEvent('这条也别记，私下丁', 4));
+    reply('答复丁');
+    stop();
+    send(userEvent('公开丙', 5));
+    reply('答复丙');
+    stop();
+    const snap = await svc.snapshot();
+    const judges = h.requests.filter(r => r.purpose === 'feiyu-notes-judge').map(prompt);
+    const writes = h.requests.filter(r => r.purpose === 'feiyu-notes-consolidate').map(prompt);
+    assert.equal(judges.length, 2);
+    assert.equal(judges[0], '公开甲');
+    assert.match(judges[1], /公开丙$/);
+    assert.doesNotMatch(judges[1], /答复丙/);
+    assert.equal(writes.length, 2);
+    assert.match(writes[0], /公开甲[\s\S]*答复甲/);
+    assert.doesNotMatch(writes[0], /公开丙|答复丙/);
+    assert.match(writes[1], /公开甲[\s\S]*答复甲[\s\S]*公开丙[\s\S]*答复丙/);
+    assert.equal(snap.diary[0].turn, 1);
+    for (const req of h.requests) assert.doesNotMatch(prompt(req), /别记|私下乙|答复乙|补充乙|私下丁|答复丁/);
+  });
+});
+
+test('host: 短答判断只带脱敏后的两条前文，不偷看后来的回答', async () => {
+  await withHome(async home => {
+    const h = makeHarness('{"skip":true}');
+    apply(h.ctx, { dataDir: dataDirFor(home) });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    const agent = h.makeAgent('short-reply');
+    h.emit('agent/created', { agent });
+    const send = event => h.emit('session/event', { id: agent.id }, event);
+    const reply = text => send({ type: 'assistant/message', data: {
+      message: { content: [{ type: 'text', text }] },
+    } });
+    const stop = () => h.emit('agent/turn-stopping', { agent });
+    send(userEvent('不相关的旧话', 1));
+    stop();
+    send(userEvent('朋友叫张三。要寄出去吗？', 2));
+    reply('远处的内容' + '嗯'.repeat(600) + '先帮你把信留着？电话 13800000000');
+    stop();
+    send(userEvent('好吧。', 3));
+    for (let i = 0; i < 14; ++i) reply(`之后的答复${i}`);
+    stop();
+    send(userEvent('另一轮的话', 4));
+    stop();
+    await svc.snapshot();
+    const prompts = purpose => h.requests.filter(r => r.purpose === purpose).map(r => r.messages[0].content[0].text);
+    const judge = prompts('feiyu-notes-judge')[2];
+    assert.match(judge, /他：.*要寄出去吗？[\s\S]*我：.*先帮你把信留着？[\s\S]*【本轮】\n他：好吧。$/);
+    assert.doesNotMatch(judge, /张三|13800000000|不相关的旧话|远处的内容|之后的答复|另一轮的话/);
+    const write = prompts('feiyu-notes-consolidate')[2];
+    assert.match(write, /【本轮】\n他：好吧。[\s\S]*之后的答复13/);
+    assert.doesNotMatch(write, /另一轮的话/);
+  });
+});
+
+test('host: 固化划清本轮边界，其他会话的日记不混进来，同会话用摘要去重', async () => {
+  await withHome(async home => {
+    const h = makeHarness('{}');
+    apply(h.ctx, { dataDir: dataDirFor(home), appendWindowTurns: 0 });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    async function turn(id, seq, messages, diary) {
+      const agent = h.makeAgent(id);
+      h.emit('agent/created', { agent });
+      h.setReply(JSON.stringify({ diary }));
+      for (const text of messages) h.emit('session/event', { id }, userEvent(text, seq++));
+      h.emit('agent/turn-stopping', { agent });
+      await svc.snapshot();
+    }
+    await turn('other', 1, ['隔壁对话'], { text: '隔壁正文', summary: '隔壁摘要' });
+    await turn('here', 1, ['昨天的事'], { text: '本地旧正文', summary: '本地旧摘要' });
+    await turn('here', 2, ['补上半句', '还有半句'], { text: '本轮的事', summary: '本轮' });
+    const sent = h.getLastRequest().messages[0].content[0].text;
+    assert.match(sent, /本地旧摘要[\s\S]*昨天的事[\s\S]*【本轮】\n他：补上半句\n\n他：还有半句/);
+    assert.doesNotMatch(sent, /隔壁|本地旧正文/);
+  });
+});
+
+/* ───────────────────────── 闸门 ───────────────────────── */
+
+test('host: 平平无奇的一句话 —— 判断还是会被叫一次，但固化不该跑', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+
+    // 这就是换掉关键词闸门**想要**的行为：每一轮都让模型看一眼，
+    // 而不是拿一张正则表去猜"这句话里有没有值得记的信号"。
+    // 所以这句平平无奇的话**必须**触发一次判断，但模型说不记 → 固化不跑。
+    h.setJudgeReply('no 只是让我改个名字');
+
+    const agent = h.makeAgent('s1');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's1' }, userEvent('帮我把这个函数改个名字'));
+    h.emit('agent/turn-stopping', { agent, turn: 1 });
+
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(h.getJudgeCalls(), 1, '每一轮都该问模型一句');
+    assert.equal(h.getStreamCalls(), 0, '模型说不记，就不该去固化');
+    assert.equal((await svc.snapshot()).diaryCount, 0);
+  });
+});
+
+test('host: 模型返回 skip 时不写日记', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness(JSON.stringify({ skip: true }));
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+
+    const agent = h.makeAgent('s1');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's1' }, userEvent('不对，你搞错了'));
+    h.emit('agent/turn-stopping', { agent, turn: 1 });
+
+    await waitFor(() => h.getStreamCalls() === 1);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal((await svc.snapshot()).diaryCount, 0);
+  });
+});
+
+test('host: 模型输出救不回来时丢弃，不污染档案', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness('我实在不知道该怎么总结，抱歉。');
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+
+    const agent = h.makeAgent('s1');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's1' }, userEvent('不对，我说的是 Python'));
+    h.emit('agent/turn-stopping', { agent, turn: 1 });
+
+    await waitFor(() => h.getStreamCalls() === 1);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const snap = await svc.snapshot();
+    assert.equal(snap.diaryCount, 0, '解析失败就该丢弃');
+    assert.equal(snap.ready, true, '插件仍应正常');
+  });
+});
+
+test('host: 模型报错时不写日记，也不抛给调用方', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    // 换一个只 yield finish(error) 的 stream
+    h.ctx.get = (n) =>
+      n === 'llm'
+        ? {
+            stream() {
+              return (async function* gen() {
+                yield { type: 'finish', reason: 'error', failure: { code: 'RATE_LIMIT', message: '限流' } };
+              })();
+            },
+          }
+        : n === 'agentDefaultModel'
+          ? { currentSelection: () => ({ provider: 'p', model: 'm' }) }
+          : undefined;
+
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+
+    const agent = h.makeAgent('s1');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's1' }, userEvent('不对，你搞错了'));
+    h.emit('agent/turn-stopping', { agent, turn: 1 });
+
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal((await svc.snapshot()).diaryCount, 0);
+  });
+});
+
+/* ───────────────────────── 注入缓存 ───────────────────────── */
+
+test('host: 同一轮内多次 assemble 拿到完全相同的文本（不换着花样想起事）', async () => {
+  await withHome(
+    async (home) => {
+      const h = makeHarness();
+      apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+      const svc = h.provided.get('feiyuMemory');
+      await svc.snapshot();
+
+      const agent = h.makeAgent('s1');
+      h.emit('agent/created', { agent });
+      h.emit('session/event', { id: 's1' }, userEvent('排序算法还是有问题，语言也没说清'));
+
+      const a = agent.contexts[0].text();
+      const b = agent.contexts[0].text();
+      const c = agent.contexts[0].text();
+      assert.equal(a, b);
+      assert.equal(b, c);
+
+      // 新一轮就该重新算
+      h.emit('session/event', { id: 's1' }, userEvent('换个话题，中午吃什么', 2));
+      const d = agent.contexts[0].text();
+      assert.notEqual(a, d, '新一轮应重新渲染');
+    },
+    {
+      seed: (() => {
+        const s = createEmptyArchive(NOW, ensurePersonaStructure('# 我是谁\n我是蓝色大肥鱼。'));
+        // d1 是最旧的那条 —— 该被"想起来"的就是它。
+        // 为什么后面还要塞 9 条：`recentEntries` 默认 8，而召回池现在
+        // **排除了「最近的事」那几条**（它们已经常驻，不该再被想起来一遍）。
+        // 只塞一两条的话，它们全落在最近窗口里，召回池是空的。
+        s.diary.push(
+          normalizeDiaryEntry({
+            id: 'd1',
+            text: '上次写排序，我没问清语言就动手了。',
+            tags: ['代码'],
+            kind: 'failure',
+            salience: 0.8,
+            resolved: false,
+            created_at: NOW - 30 * 86400000,
+          }),
+        );
+        for (let k = 2; k <= 10; k++) {
+          s.diary.push(
+            normalizeDiaryEntry({
+              id: 'd' + k,
+              text: '第 ' + k + ' 条闲聊，没什么值得记的。',
+              tags: ['闲聊'],
+              kind: 'chat',
+              salience: 0.6,
+              created_at: NOW - (11 - k) * 86400000,
+            }),
+          );
+        }
+        return s;
+      })(),
+    },
+  );
+});
+
+test('host: 闲聊时真的会翻出旧事', async () => {
+  await withHome(
+    async (home) => {
+      const h = makeHarness();
+      apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+      const svc = h.provided.get('feiyuMemory');
+      await svc.snapshot();
+
+      const agent = h.makeAgent('s1');
+      h.emit('agent/created', { agent });
+      h.emit('session/event', { id: 's1' }, userEvent('排序算法还是有问题，语言也没说清'));
+
+      const injected = agent.contexts[0].text();
+      // 2026-10-27：那一栏的标题去掉了，只能靠条目原话判 —— 时间前缀可能是
+      // 「上个月」这种，各版本措辞不同，别拿它当锚点。
+      assert.ok(injected.includes('上次写排序'), `应召回旧事，实际：\n${injected}`);
+      assert.ok(injected.includes('排序'));
+    },
+    {
+      seed: (() => {
+        const s = createEmptyArchive(NOW, ensurePersonaStructure('# 我是谁\n我是蓝色大肥鱼。'));
+        // d1 是最旧的那条 —— 该被"想起来"的就是它。
+        // 为什么后面还要塞 9 条：`recentEntries` 默认 8，而召回池现在
+        // **排除了「最近的事」那几条**（它们已经常驻，不该再被想起来一遍）。
+        // 只塞一两条的话，它们全落在最近窗口里，召回池是空的。
+        s.diary.push(
+          normalizeDiaryEntry({
+            id: 'd1',
+            text: '上次写排序，我没问清语言就动手了。',
+            tags: ['代码'],
+            kind: 'failure',
+            salience: 0.8,
+            resolved: false,
+            created_at: NOW - 30 * 86400000,
+          }),
+        );
+        for (let k = 2; k <= 10; k++) {
+          s.diary.push(
+            normalizeDiaryEntry({
+              id: 'd' + k,
+              text: '第 ' + k + ' 条闲聊，没什么值得记的。',
+              tags: ['闲聊'],
+              kind: 'chat',
+              salience: 0.6,
+              created_at: NOW - (11 - k) * 86400000,
+            }),
+          );
+        }
+        return s;
+      })(),
+    },
+  );
+});
+
+/* ───────────────────────── 降级 ───────────────────────── */
+
+test('host: 档案目录坏掉时降级运行 —— 不抛错、不注入、不影响对话', async () => {
+  await withHome(async (home) => {
+    // 把档案目录位置占成一个文件，制造写盘失败
+    await writeFile(path.join(home, 'feiyu-notes'), 'not a directory', 'utf8');
+
+    const h = makeHarness();
+    assert.doesNotThrow(() => apply(h.ctx, { debugLog: false }));
+    const svc = h.provided.get('feiyuMemory');
+
+    const snap = await svc.snapshot();
+    assert.equal(snap.degraded, true, '应标记为降级');
+    assert.equal(snap.diaryCount, 0);
+
+    const agent = h.makeAgent('s1');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's1' }, userEvent('不对，你搞错了'));
+    assert.doesNotThrow(() => h.emit('agent/turn-stopping', { agent, turn: 1 }));
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(h.getStreamCalls(), 0, '降级时不该调模型');
+    assert.equal(agent.contexts[0].text(), '', '降级时不注入任何东西');
+  });
+});
+
+test('host: enabled=false 时彻底不工作', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false, enabled: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+
+    const agent = h.makeAgent('s1');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's1' }, userEvent('不对，你搞错了'));
+    h.emit('agent/turn-stopping', { agent, turn: 1 });
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(h.getStreamCalls(), 0);
+    assert.equal(agent.contexts[0].text(), '');
+  });
+});
+
+/* ───────────────────────── 服务面 ───────────────────────── */
+
+test('host: 导出 → 焚毁 → 导入 往返能把记忆带回来', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+
+    const agent = h.makeAgent('s1');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's1' }, userEvent('不对，我说的是 Python'));
+    h.emit('agent/turn-stopping', { agent, turn: 1 });
+    await waitFor(async () => (await svc.snapshot()).diaryCount === 1);
+
+    const file = await svc.exportPack();
+    assert.ok(file.endsWith('.dshpack'), `导出路径异常：${file}`);
+    assert.ok((await stat(file)).size > 0);
+
+    await svc.burn();
+    assert.equal((await svc.snapshot()).diaryCount, 0, '焚毁后应清空');
+
+    const r = await svc.importPack(file, 'replace');
+    assert.equal(r.diaryCount, 1, '导入应把记忆带回来');
+    assert.ok((await svc.snapshot()).diary[0].text.includes('语言'));
+  });
+});
+
+test('host: 焚毁会清掉记忆但保留人格锚点', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    await svc.burn();
+
+    const snap = await svc.snapshot();
+    assert.equal(snap.diaryCount, 0);
+    assert.equal(snap.relationship.traits.length, 0);
+    assert.ok(snap.persona.includes('feiyu:anchor:begin'), '锚点标记必须在');
+    assert.ok(snap.persona.includes('蓝色大肥鱼'), '出厂人格必须还在');
+  });
+});
+
+/* ─────────────────── 客户端面板的数据接口 ─────────────────── */
+
+/**
+ * 面板读日记走的是 HTTP，不是 Cordis RPC —— 理由见 src/host/index.mjs
+ * 里 `PANEL_BASE` 那段注释（已安装的客户端插件拿不到自己的 host RPC）。
+ *
+ * 这一组测试盯三件事：**能看、能删、能带走**，外加一条安全回归。
+ */
+
+const SAMPLE = createEmptyArchive(NOW, ensurePersonaStructure('# 测试人格'));
+
+/** 面板测试的种子档案。**必须在 apply 之前落盘** —— 插件是在 apply 时读档案的。 */
+function makeSeed() {
+  return {
+    ...SAMPLE,
+    diary: [
+      // 注意 normalizeDiaryEntry 只收一个参数，id/created_at/session 都得写全。
+      // 少了 id 就会变成字符串 "undefined"，两条日记撞成同一个 id。
+      normalizeDiaryEntry({
+        id: 'd_test_01',
+        text: '他让我写排序，我没问清语言就动手了。',
+        tags: ['代码'],
+        kind: 'failure',
+        salience: 0.7,
+        created_at: NOW - 86400000,
+        session: 's1',
+      }),
+      normalizeDiaryEntry({
+        id: 'd_test_02',
+        text: '他翻出一篇很久以前写的小说发给我看。',
+        tags: ['小说'],
+        kind: 'chat',
+        salience: 0.5,
+        created_at: NOW,
+        session: 's1',
+      }),
+    ],
+    relationship: {
+      ...SAMPLE.relationship,
+      nickname: '肥鱼',
+      traits: [
+        {
+          key: '铺垫',
+          value: '讨厌铺垫',
+          evidence: '我说了三段他说说重点',
+          about: 'user',
+          confidence: 2,
+          salience: 0.8,
+        },
+        { key: '诚实', value: '不假装记得', evidence: '', about: 'self', confidence: 1, salience: 0.5 },
+      ],
+    },
+  };
+}
+
+/** 起一个已经读到种子档案的插件 */
+async function seededHarness(home) {
+  const h = makeHarness();
+  apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+  await h.provided.get('feiyuMemory').snapshot();
+  return h;
+}
+
+for (const mode of ['merge', 'replace']) {
+  test(`host: ${mode} 导入恢复明确选择的已删条目，重启后不复活其他日记`, async () => {
+    await withHome(async home => {
+      const svc = (await seededHarness(home)).provided.get('feiyuMemory');
+      const incoming = makeSeed();
+      incoming.diary.pop();
+      const file = path.join(home, 'one.dshpack');
+      await writeFile(file, packArchive(incoming));
+      await svc.forget('d_test_01');
+      const ids = mode === 'merge' ? ['d_test_01', 'd_test_02'] : ['d_test_01'];
+      assert.equal((await svc.importPack(file, mode)).diaryCount, ids.length);
+      const restarted = (await seededHarness(home)).provided.get('feiyuMemory');
+      assert.deepEqual((await restarted.snapshot()).diary.map(e => e.id), ids);
+    }, { seed: makeSeed() });
+  });
+}
+
+test('host: 缺少月份文件的可解压包不能覆盖原档案', async () => {
+  await withHome(async home => {
+    const svc = (await seededHarness(home)).provided.get('feiyuMemory');
+    const file = path.join(home, 'partial.dshpack');
+    await writeFile(file, zipSync(archiveToFiles(makeSeed()).filter(f => !f.name.endsWith('.jsonl'))));
+    await assert.rejects(svc.importPack(file, 'replace'), /未导入/);
+    assert.equal((await svc.snapshot()).diaryCount, 2);
+  }, { seed: makeSeed() });
+});
+
+test('host: 月份文件写失败时导入不生效，焚毁失败也保留原档案', async () => {
+  await withHome(async home => {
+    const svc = (await seededHarness(home)).provided.get('feiyuMemory');
+    const dir = dataDirFor(home);
+    const before = await svc.snapshot();
+    const incoming = makeSeed();
+    incoming.relationship.nickname = '不该出现的新昵称';
+    incoming.diary[0].text = '不该出现在重启后的第一月';
+    incoming.diary[1].date = '2099-10-01';
+    const file = path.join(home, 'blocked.dshpack');
+    await writeFile(file, packArchive(incoming));
+    const block = path.join(dir, 'diary', `2099-10.jsonl.tmp-${process.pid}`);
+    await mkdir(block);
+    await assert.rejects(svc.importPack(file, 'replace'), /写入失败/);
+    assert.deepEqual((await svc.snapshot()).diary, before.diary);
+    await rm(block, { recursive: true });
+    const stop = path.join(dir, `manifest.json.tmp-${process.pid}`);
+    await mkdir(stop);
+    assert.equal(await svc.burn(), false);
+    assert.deepEqual((await svc.snapshot()).diary, before.diary);
+    await rm(stop, { recursive: true });
+    const restarted = (await seededHarness(home)).provided.get('feiyuMemory');
+    const after = await restarted.snapshot();
+    assert.deepEqual(after.diary, before.diary);
+    assert.equal(after.relationship.nickname, before.relationship.nickname);
+  }, { seed: makeSeed() });
+});
+
+test('host: 月文件有坏行时不允许删除或启动重写覆盖原件', async () => {
+  await withHome(async home => {
+    const svc = (await seededHarness(home)).provided.get('feiyuMemory');
+    const target = (await svc.snapshot()).diary[0];
+    const file = path.join(dataDirFor(home), 'diary', `${target.date.slice(0, 7)}.jsonl`);
+    const partial = (await readFile(file, 'utf8')) + '{"id":"断在这里';
+    await writeFile(file, partial);
+    await assert.rejects(svc.forget(target.id), /写入失败/);
+    const restarted = (await seededHarness(home)).provided.get('feiyuMemory');
+    assert.equal((await restarted.snapshot()).degraded, true);
+    assert.equal(await readFile(file, 'utf8'), partial);
+  }, { seed: makeSeed() });
+});
+
+for (const operation of ['忘掉', '焚毁']) {
+  test(`host: ${operation}后丢弃进行中及排队的固化，后续对话不夹带旧内容`, async () => {
+    const seed = makeSeed();
+    for (const e of seed.diary) e.summary = '已有摘要';
+    await withHome(async home => {
+      const h = await seededHarness(home);
+      const svc = h.provided.get('feiyuMemory');
+      const agent = h.makeAgent('s1');
+      const speak = (text, seq) => {
+        h.emit('session/event', { id: agent.id }, userEvent(text, seq));
+        h.emit('agent/turn-stopping', { agent });
+      };
+      const llm = h.ctx.get('llm');
+      const stream = llm.stream;
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      let started;
+      const pending = new Promise(resolve => { started = resolve; });
+      llm.stream = async function* (opts) {
+        if (opts.purpose === 'feiyu-notes-consolidate') {
+          started();
+          await gate;
+        }
+        yield* stream(opts);
+      };
+      speak('过时内容甲', 1);
+      await pending;
+      speak('过时内容乙', 2);
+      if (operation === '焚毁') h.emit('agent/disposed', { agent });
+      try {
+        assert.equal(await (operation === '忘掉' ? svc.forget('d_test_02') : svc.burn()), true);
+      } finally { release(); }
+      const expected = operation === '忘掉' ? 1 : 0;
+      assert.equal((await svc.snapshot()).diaryCount, expected);
+      assert.equal(h.getJudgeCalls(), 1);
+      h.setReply(JSON.stringify({ diary: { text: '我和他在公园看鸭子。', summary: '看鸭子' } }));
+      speak('公园看鸭子', 3);
+      assert.equal((await svc.snapshot()).diaryCount, expected + 1);
+      assert.doesNotMatch(JSON.stringify(h.getLastRequest().messages), /过时内容|小说/);
+      assert.equal((await (await seededHarness(home)).provided.get('feiyuMemory').snapshot()).diaryCount, expected + 1);
+    }, { seed });
+  });
+}
+
+test('host: 固化写失败时不发布未保存的日记，诊断区别于主动跳过', async () => {
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const svc = h.provided.get('feiyuMemory');
+    const agent = h.makeAgent('record');
+    const turn = async seq => {
+      h.emit('session/event', { id: agent.id }, userEvent('记下这句话', seq));
+      h.emit('agent/turn-stopping', { agent });
+      return svc.snapshot();
+    };
+    await mkdir(path.join(dataDirFor(home), `manifest.json.tmp-${process.pid}`));
+    const failed = await turn(1);
+    assert.equal(failed.diaryCount, 0);
+    assert.equal(failed.diagnostics.lastRecord, 'write_failed');
+    h.setJudgeReply('no');
+    assert.equal((await turn(2)).diagnostics.lastRecord, 'judge_skip');
+    h.setJudgeReply('yes');
+    h.setReply('{"skip":true}');
+    assert.equal((await turn(3)).diagnostics.lastRecord, 'model_skip');
+    h.setReply('格式错误');
+    assert.equal((await turn(4)).diagnostics.lastRecord, 'invalid_json');
+    h.setReply('{}');
+    assert.equal((await turn(5)).diagnostics.lastRecord, 'invalid_format');
+  });
+});
+
+test('host: 四类模型任务统计实际用量和耗时，日志不留输入、输出或异常原文', async () => {
+  const seed = makeSeed();
+  seed.diary[0].text = '私密标记-日记';
+  seed.diary[0].summary = '私密标记-摘要';
+  await withHome(async home => {
+    const h = makeHarness();
+    const messages = [];
+    h.ctx.logger = { info: s => messages.push(s), warn: s => messages.push(s) };
+    const llm = h.ctx.get('llm');
+    const responses = {
+      'feiyu-notes-judge': 'yes 私密标记-理由',
+      'feiyu-notes-consolidate': '{"skip":false,"forget":["d_test_01"],"diary":{"text":"私密标记-新日记","summary":"已有","salience":0.8}}',
+      'feiyu-notes-summary': '{"items":[{"id":"d_test_02","summary":"补全"},{"id":"d_test_01","summary":"不能覆盖"}]}',
+      'feiyu-notes-recall': '{"ids":["d_test_01"]}',
+    };
+    llm.stream = async function* ({ purpose }) {
+      if (!responses[purpose]) throw new Error('私密标记-异常');
+      yield { type: 'text-delta', text: responses[purpose] };
+      yield { type: 'usage', usage: { inputTokens: 30, outputTokens: 4, cacheReadTokens: 20 } };
+      yield { type: 'finish', reason: 'stop' };
+    };
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: true });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    const agent = h.makeAgent('私密标记-会话');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: agent.id }, userEvent('私密标记-原句', 1));
+    h.emit('agent/turn-stopping', { agent });
+    assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'done'));
+    const recall = () => h.tools.get('feiyu_recall').execute({ query: '私密标记-查询' }, { agent });
+    await recall();
+    agent.contexts[0].text();
+    responses['feiyu-notes-recall'] = null;
+    await recall();
+    const { diagnostics } = JSON.parse((await h.callRoute('/feiyu-notes/state')).body);
+    assert.equal(diagnostics.lastRecord, 'saved');
+    assert.equal(diagnostics.summary.done, 1);
+    for (const task of ['judge', 'consolidate', 'summary', 'recall']) {
+      const stats = diagnostics.tasks[task];
+      assert.equal(stats.calls, task === 'recall' ? 2 : 1);
+      assert.equal(stats.succeeded, 1);
+      assert.equal(stats.successRate, 1 / stats.calls);
+      assert.ok(stats.elapsedMs >= 0);
+      assert.deepEqual([stats.inputTokens, stats.outputTokens, stats.cacheReadTokens], [30, 4, 20]);
+    }
+    assert.equal(diagnostics.tasks.recall.lastReason, 'stream_error');
+    const log = await readFile(path.join(dataDirFor(home), 'feiyu.debug.log'), 'utf8');
+    assert.match(log, /stream_error/);
+    assert.doesNotMatch([log, ...messages, JSON.stringify(diagnostics)].join('\n'), /私密标记/);
+    const restarted = (await seededHarness(home)).provided.get('feiyuMemory');
+    const snap = await restarted.snapshot();
+    assert.equal(snap.diary.find(e => e.id === 'd_test_01').summary, '私密标记-摘要');
+    assert.equal(snap.diary.find(e => e.id === 'd_test_02').summary, '补全');
+  }, { seed });
+});
+
+test('host: 补摘要时原文已被替换，旧任务不覆盖新摘要', async () => {
+  const seed = makeSeed();
+  seed.diary[1].summary = '保留';
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const svc = h.provided.get('feiyuMemory');
+    h.setJudgeReply('no');
+    const llm = h.ctx.get('llm');
+    const stream = llm.stream;
+    llm.stream = async function* (opts) {
+      if (opts.purpose !== 'feiyu-notes-summary') return yield* stream(opts);
+      const file = path.join(home, 'new.dshpack');
+      seed.diary[0] = { ...seed.diary[0], text: '新正文', summary: '新摘要' };
+      await writeFile(file, packArchive(seed));
+      await svc.importPack(file, 'replace');
+      yield { type: 'text-delta', text: '{"items":[{"id":"d_test_01","summary":"旧摘要"}]}' };
+    };
+    const agent = h.makeAgent('summary-changed');
+    h.emit('session/event', { id: agent.id }, userEvent('你好', 1));
+    h.emit('agent/turn-stopping', { agent });
+    assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'done'));
+    const { diary, diagnostics } = await svc.snapshot();
+    assert.equal(diagnostics.tasks.summary.lastReason, 'source_changed');
+    assert.equal(diagnostics.summary.done, 0);
+    assert.equal(diary[0].summary, '新摘要');
+  }, { seed });
+});
+
+for (const failure of ['stream_error', 'truncated', 'write_failed', 'timeout']) {
+  test(`host: 摘要 ${failure} 不发布部分结果，状态说明失败原因`, async t => {
+    await withHome(async home => {
+      const h = await seededHarness(home);
+      const svc = h.provided.get('feiyuMemory');
+      const dir = dataDirFor(home);
+      const llm = h.ctx.get('llm');
+      const stream = llm.stream;
+      h.setJudgeReply('no');
+      if (failure === 'timeout') {
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        t.mock.method(AbortSignal, 'timeout', ms => timeout(ms === 60000 ? 10 : ms));
+      }
+      llm.stream = async function* (opts) {
+        if (opts.purpose !== 'feiyu-notes-summary') return yield* stream(opts);
+        if (failure === 'timeout') await new Promise(() => {});
+        yield { type: 'text-delta', text: '{"items":[{"id":"d_test_01","summary":"不能落盘"}]}' };
+        if (failure === 'write_failed') await mkdir(path.join(dir, `manifest.json.tmp-${process.pid}`));
+        if (failure === 'stream_error') throw new Error('provider 异常');
+        yield { type: 'finish', reason: { kind: failure === 'truncated' ? 'max-tokens' : 'stop' } };
+      };
+      const agent = h.makeAgent('summary-failure');
+      h.emit('session/event', { id: agent.id }, userEvent('你好', 1));
+      h.emit('agent/turn-stopping', { agent });
+      assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'error'));
+      const { diary, diagnostics } = await svc.snapshot();
+      assert.equal(diagnostics.summary.reason, failure);
+      assert.equal(diagnostics.summary.done, 0);
+      assert.equal(diagnostics.tasks.summary.inputTokens, null);
+      assert.ok(diary.every(e => !e.summary));
+      if (failure !== 'write_failed') {
+        const manifest = JSON.parse(await readFile(path.join(dir, 'manifest.json'), 'utf8'));
+        assert.deepEqual(manifest.summary_backfill, diagnostics.summary);
+      }
+    }, { seed: makeSeed() });
+  });
+}
+
+test('panel: 三个接口都注册上了', async () => {
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    assert.deepEqual(
+      [...h.routes.keys()].sort(),
+      ['exact:/feiyu-notes/export', 'exact:/feiyu-notes/forget', 'exact:/feiyu-notes/state'],
+    );
+  }, { seed: makeSeed() });
+});
+
+test('panel: GET /state 给出界面要的字段，且按时间倒序', async () => {
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    const res = await h.callRoute('/feiyu-notes/state');
+    assert.equal(res.statusCode, 200);
+    assert.match(res.headers['content-type'], /application\/json/);
+    const body = JSON.parse(res.body);
+
+    assert.equal(body.ok, true);
+    assert.equal(body.count, 2);
+    assert.equal(body.diary.length, 2);
+    assert.ok(body.diary[0].text.includes('小说'), '最近的排最前');
+    assert.ok(body.diary[1].text.includes('排序'));
+
+    const mine = body.traits.filter((t) => t.about === 'user');
+    const self = body.traits.filter((t) => t.about === 'self');
+    assert.equal(mine.length, 1);
+    assert.equal(self.length, 1);
+    assert.equal(mine[0].evidence, '我说了三段他说说重点');
+    assert.equal(body.facts.nickname, '肥鱼');
+  }, { seed: makeSeed() });
+});
+
+test('panel: POST /forget 真的删掉，界面上就没有了', async () => {
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    const before = await h.callRoute('/feiyu-notes/state');
+    const target = JSON.parse(before.body).diary[0];
+    assert.ok(target.id);
+
+    const res = await h.callRoute('/feiyu-notes/forget', { method: 'POST', body: { id: target.id } });
+    assert.equal(res.statusCode, 200);
+    const out = JSON.parse(res.body);
+    assert.equal(out.removed, true);
+    assert.equal(out.count, 1);
+
+    const after = await h.callRoute('/feiyu-notes/state');
+    const body = JSON.parse(after.body);
+    assert.equal(body.count, 1);
+    assert.ok(!body.diary.some((e) => e.id === target.id));
+  }, { seed: makeSeed() });
+});
+
+test('panel: 跨站 POST /forget 会被挡（Content-Type 不是 json）', async () => {
+  // 审计报告 F3：跨站的 text/plain POST 属于「简单请求」，浏览器不做预检就发，
+  // 服务端照常执行 —— 而日记 id 是 d_YYYYMMDD_NN，枚举一遍就能删光。
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    const before = JSON.parse((await h.callRoute('/feiyu-notes/state')).body);
+    const target = before.diary[0];
+
+    const res = await h.callRoute('/feiyu-notes/forget', {
+      method: 'POST',
+      body: { id: target.id },
+      headers: {
+        'content-type': 'text/plain;charset=UTF-8',
+        origin: 'https://attacker.invalid',
+        host: '127.0.0.1:1234',
+        'sec-fetch-site': 'cross-site',
+      },
+    });
+
+    assert.notEqual(res.statusCode, 200, '跨站请求不能被当成正常请求');
+    const after = JSON.parse((await h.callRoute('/feiyu-notes/state')).body);
+    assert.equal(after.count, before.count, '一条都不能少');
+  }, { seed: makeSeed() });
+});
+
+test('panel: 同源但 Origin 不对 → 也挡（双保险）', async () => {
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    const before = JSON.parse((await h.callRoute('/feiyu-notes/state')).body);
+    const target = before.diary[0];
+
+    const res = await h.callRoute('/feiyu-notes/forget', {
+      method: 'POST',
+      body: { id: target.id },
+      headers: {
+        'content-type': 'application/json',
+        origin: 'https://attacker.invalid',
+        host: '127.0.0.1:1234',
+        'sec-fetch-site': 'cross-site',
+      },
+    });
+
+    assert.notEqual(res.statusCode, 200);
+    const after = JSON.parse((await h.callRoute('/feiyu-notes/state')).body);
+    assert.equal(after.count, before.count);
+  }, { seed: makeSeed() });
+});
+
+test('panel: 没有任何来源头（桌面端 renderer 的常态）→ 必须放行', async () => {
+  // ⚠️ 这条是回归：2026-10-26 社区报「忘掉按钮点不动」。
+  //
+  // 前端带了 Content-Type: application/json，所以不是那条闸；是来源判定 ——
+  // 桌面端（Electron）的同源 fetch 未必带 Origin / Sec-Fetch-Site，
+  // 两个都没有就被判成跨站、403，而前端又不检查 r.ok，于是「点了没反应」。
+  //
+  // 判定顺序现在是：有 Sec-Fetch-Site 看它 → 有 Origin 比对 host → 都没有就放行。
+  // 浏览器发起的跨站 POST 一定至少带一个，所以这条没有放松防护。
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    const before = JSON.parse((await h.callRoute('/feiyu-notes/state')).body);
+    const target = before.diary[0];
+
+    const res = await h.callRoute('/feiyu-notes/forget', {
+      method: 'POST',
+      body: { id: target.id },
+      headers: {
+        'content-type': 'application/json',
+        origin: '',
+        host: '127.0.0.1:1234',
+        'sec-fetch-site': '',
+      },
+    });
+
+    assert.equal(res.statusCode, 200, '没有来源头不该被当成跨站');
+    assert.equal(JSON.parse(res.body).removed, true, '应该真删掉');
+    const after = JSON.parse((await h.callRoute('/feiyu-notes/state')).body);
+    assert.equal(after.count, before.count - 1);
+  }, { seed: makeSeed() });
+});
+
+test('panel: 只有 Sec-Fetch-Site 且是 cross-site → 仍然要挡', async () => {
+  // 反向回归：放宽"两个都没有"之后，有明确跨站信号的必须继续挡住。
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    const before = JSON.parse((await h.callRoute('/feiyu-notes/state')).body);
+    const target = before.diary[0];
+
+    const res = await h.callRoute('/feiyu-notes/forget', {
+      method: 'POST',
+      body: { id: target.id },
+      headers: {
+        'content-type': 'application/json',
+        origin: '',
+        host: '127.0.0.1:1234',
+        'sec-fetch-site': 'cross-site',
+      },
+    });
+
+    assert.notEqual(res.statusCode, 200);
+    const after = JSON.parse((await h.callRoute('/feiyu-notes/state')).body);
+    assert.equal(after.count, before.count);
+  }, { seed: makeSeed() });
+});
+
+test('panel: 删掉的那条会从磁盘上一起消失（不是只从界面消失）', async () => {
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    const svc = h.provided.get('feiyuMemory');
+    const snap = await svc.snapshot();
+    const target = snap.diary.find((e) => e.text.includes('排序'));
+    assert.ok(target, '种子里应该有那条');
+
+    assert.equal(await svc.forget(target.id), true);
+
+    // 关键：不只是内存里少了，**磁盘上也得少了** —— 否则重启又回来了。
+    const raw = await readFile(
+      path.join(dataDirFor(home), 'diary', new Date(target.created_at).toISOString().slice(0, 7) + '.jsonl'),
+      'utf8',
+    );
+    assert.ok(!raw.includes(target.id), '磁盘上不该还有这条');
+    assert.equal((await svc.snapshot()).diaryCount, 1);
+  }, { seed: makeSeed() });
+});
+
+test('panel: forget 一个不存在的 id 会老实说没删掉', async () => {
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    const res = await h.callRoute('/feiyu-notes/forget', { method: 'POST', body: { id: 'd_nope' } });
+    assert.equal(res.statusCode, 200);
+    assert.equal(JSON.parse(res.body).removed, false);
+  }, { seed: makeSeed() });
+});
+
+test('panel: 删除遇到真实写盘失败不报成功，连续三次才降级，成功写盘清零', async () => {
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    const svc = h.provided.get('feiyuMemory');
+    const dir = dataDirFor(home);
+    // 用同名目录挡住 manifest 的原子写，实际档案保持可读。
+    const block = path.join(dir, `manifest.json.tmp-${process.pid}`);
+    const remove = id => h.callRoute('/feiyu-notes/forget', { method: 'POST', body: { id } });
+    const fail = async (id) => {
+      const res = await remove(id);
+      assert.equal(res.statusCode, 500);
+      assert.equal(JSON.parse(res.body).ok, false);
+      assert.ok((await svc.snapshot()).diary.some(e => e.id === id));
+      const manifest = JSON.parse(await readFile(path.join(dir, 'manifest.json'), 'utf8'));
+      assert.ok(!manifest.deleted_ids.includes(id));
+    };
+
+    await mkdir(block);
+    await assert.rejects(svc.forget('d_test_01'), /档案写入失败/);
+    await rm(block, { recursive: true });
+    assert.equal(await svc.forget('d_test_01'), true);
+    await mkdir(block);
+    await fail('d_test_02');
+    await fail('d_test_02');
+    assert.equal((await svc.snapshot()).degraded, false);
+    await fail('d_test_02');
+    assert.equal(JSON.parse((await h.callRoute('/feiyu-notes/state')).body).degraded, true);
+    await rm(block, { recursive: true });
+    assert.equal(await svc.forget('d_test_02'), true);
+    assert.equal((await svc.snapshot()).degraded, false);
+    const restarted = await seededHarness(home);
+    assert.equal((await restarted.provided.get('feiyuMemory').snapshot()).diaryCount, 0);
+  }, { seed: makeSeed() });
+});
+
+test('host: 删除当月最后一条后同日再记，重新加载只读到新日记和摘要', async () => {
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    const svc = h.provided.get('feiyuMemory');
+    const agent = h.makeAgent('rewrite');
+    h.emit('agent/created', { agent });
+    const record = async (seq, text) => {
+      h.setReply(JSON.stringify({ skip: false, diary: { text, summary: `索引${seq}`, salience: 0.7 } }));
+      h.emit('session/event', { id: agent.id }, userEvent(text, seq));
+      h.emit('agent/turn-stopping', { agent });
+      return (await svc.snapshot()).diary[0];
+    };
+    const first = await record(1, '他说想去湖边。');
+    assert.equal(await svc.forget(first.id), true);
+    const second = await record(2, '他改主意去爬山了。');
+    assert.notEqual(second.id, first.id);
+    const restarted = await seededHarness(home);
+    const snap = await restarted.provided.get('feiyuMemory').snapshot();
+    assert.deepEqual(snap.diary.map(e => [e.id, e.text, e.summary]), [[second.id, '他改主意去爬山了。', '索引2']]);
+  });
+});
+
+test('panel: GET /export 返回可下载的字节', async () => {
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    const res = await h.callRoute('/feiyu-notes/export');
+    assert.equal(res.statusCode, 200);
+    assert.match(res.headers['content-disposition'], /attachment/);
+    assert.ok(res.body.length > 100, '应该是一个真的 zip');
+    assert.equal(res.body[0], 0x50);
+    assert.equal(res.body[1], 0x4b, 'ZIP 魔数 PK');
+  }, { seed: makeSeed() });
+});
+
+test('panel: 方法不对返回 405，不会误伤数据', async () => {
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    assert.equal((await h.callRoute('/feiyu-notes/state', { method: 'POST' })).statusCode, 405);
+    assert.equal((await h.callRoute('/feiyu-notes/forget', { method: 'GET' })).statusCode, 405);
+  }, { seed: makeSeed() });
+});
+
+test('panel: 响应不带 CORS 头 —— 这是真正有意义的防护', async () => {
+  await withHome(async (home) => {
+    const h = await seededHarness(home);
+    const res = await h.callRoute('/feiyu-notes/state');
+    const keys = Object.keys(res.headers).join(' ');
+    assert.ok(
+      !/access-control-allow-origin/i.test(keys),
+      '加了 CORS 就等于把私人日记开放给浏览器里任何网站',
+    );
+  }, { seed: makeSeed() });
+});
+
+test('panel: 没有 webServer 服务时安静跳过，不影响插件其余部分', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    const origGet = h.ctx.get;
+    h.ctx.get = (n) => (n === 'webServer' ? undefined : origGet(n));
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    assert.equal(h.routes.size, 0, '没有 webServer 就不该注册任何路由');
+    const svc = h.provided.get('feiyuMemory');
+    assert.ok(svc, 'feiyuMemory 服务必须还在');
+    assert.equal((await svc.snapshot()).ready, true);
+  });
+});
+
+/* ─────────────── 主动记一条：给鱼用的工具 ─────────────── */
+
+/**
+ * 这里测的是"**哪一棒想到了什么，自己说一声就记下**"这条路。
+ *
+ * 它跟固化那条路的区别：固化是插件判断 + 模型生成；这个是**鱼主动发起**。
+ * 用户的原话是"不是自己切后台搞" —— 所以必须**当场落盘**，
+ * 工具返回之前条目就该在档案里。
+ */
+
+/* ── 2026-10-27：`feiyu_note` 和「我自己想的」那一栏整栏下线，
+   这一组测试跟着删。档案里那 58 条 `kind: "note"` 不动，但不再渲染、
+   也不再进召回池 —— 理由见 persona.mjs 里那段注释。 ── */
+
+test('handnote: 首次运行会建一份带说明的手记文件', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const notePath = path.join(dataDirFor(home), '手记.md');
+    assert.ok(existsSync(notePath), '手记文件该被建出来');
+    const text = await readFile(notePath, 'utf8');
+    assert.match(text, /一行一条/, '**文件自己就是文档** —— 打开就知道怎么写');
+    assert.match(text, /永远不会覆盖或清空它/, '要讲清它是只读的，别人才敢写');
+  });
+});
+
+test('handnote: 用户写进去的原话，下一轮就出现在注入里', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const notePath = path.join(dataDirFor(home), '手记.md');
+    await writeFile(
+      notePath,
+      '# 手记\n\n- 别把"记不清"说成"忘了"。\n- 他讨厌我上来就动手。\n',
+      'utf8',
+    );
+
+    const agent = h.makeAgent('s_note');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's_note' }, userEvent('随便说点什么', 1));
+    const injected = agent.contexts[0].text();
+    assert.match(injected, /手记：/, injected);
+    assert.match(injected, /别把"记不清"说成"忘了"/);
+    assert.match(injected, /他讨厌我上来就动手/);
+  });
+});
+
+test('handnote: 注入里带着"去翻档案"的指针 —— 这是唯一的发现渠道', async () => {
+  // 2026-10-27：原来这条测的是给 `feiyu_note` 的那半句提示。
+  // 那个工具（连同「我自己想的」那一栏）整栏下线了，指针只剩检索工具这一条。
+  // 断言的用意没变：**注入是唯一能让别的肥鱼知道工具存在的地方。**
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const agent = h.makeAgent('s_hint');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's_hint' }, userEvent('你好', 1));
+    const injected = agent.contexts[0].text();
+    assert.match(injected, /feiyu_recall/, '不写这句，别的肥鱼根本不知道这条路存在');
+    // 2026-11-03：从「想不起来就回想一下」改成「最后一招」。
+    // 旧措辞读起来像「有需要就用」，于是每问一句都去翻 —— 用户的原话是
+    // 「一问就是 recall 查的，不是自己的」。**代价要写出来，才叫迫不得已。**
+    assert.match(injected, /最后一招/, '要写明这是最后手段，不是顺手查一下');
+    assert.ok(!injected.includes('feiyu_note'), '那个工具已经删了，指针不该还留着');
+  });
+});
+
+/* ─────────────── persona.md 真的能改吗 ─────────────── */
+
+/**
+ * `persona.default.md` 里明写着：
+ *   *"用户可以直接改这个文件（改的是自己的档案，不是仓库里的这份默认值）"*
+ *
+ * **而这句话在这之前是假的。** 插件启动后再也不读 `persona.md`，
+ * 落盘时拿内存里那份整份写回，`mergeArchives` 里还写死 `persona: base.persona` ——
+ * 人改完，插件下一次写日记就把它悄悄覆盖回去。
+ *
+ * 一个承诺了可编辑、实际改不了的文件。
+ */
+const MARKER = '- 该皮的时候皮，他先开玩笑我接得住。';
+
+test('persona: 手动改 persona.md，**下一轮就生效**（不用重启）', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const file = path.join(dataDirFor(home), 'persona.md');
+    const text = await readFile(file, 'utf8');
+    await writeFile(file, text.replace('## 说话方式', `## 说话方式\n\n${MARKER}`), 'utf8');
+
+    const agent = h.makeAgent('s_edit');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's_edit' }, userEvent('你好', 1));
+    const injected = agent.contexts[0].text();
+    assert.match(injected, /该皮的时候皮/, `改动没生效：${injected.slice(0, 200)}`);
+  });
+});
+
+test('persona: 手动改完之后**落盘不会把它覆盖掉**', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const file = path.join(dataDirFor(home), 'persona.md');
+    const text = await readFile(file, 'utf8');
+    // 这一条带 seed，种子人格是 `# 测试人格`（**没有** `## 说话方式`）——
+    // 硬按那个标题替换根本替换不到，测试就会报"改动被覆盖了"，
+    // 而真相是压根没改进去。所以挑一个真的存在的锚点，
+    // 并且**改完先确认改动进了文件**。
+    const anchor = text.includes('## 说话方式') ? '## 说话方式' : '# 测试人格';
+    await writeFile(file, text.replace(anchor, `${anchor}\n\n${MARKER}`), 'utf8');
+    assert.match(await readFile(file, 'utf8'), /该皮的时候皮/, '前置条件：改动得先真的落进文件');
+
+    // 触发一次 persist（整份重写）。
+    //
+    // 2026-10-27：这里原来调 `feiyu_note`，那个工具下线了。改用面板的「忘掉」——
+    // 它走的是同一条 `persist()`，而被测的是「写盘会不会覆盖人的改动」，
+    // 跟用哪条路触发无关。
+    const st = JSON.parse((await h.callRoute('/feiyu-notes/state')).body);
+    const res = await h.callRoute('/feiyu-notes/forget', {
+      method: 'POST',
+      body: { id: st.diary[0].id },
+      headers: {
+        'content-type': 'application/json',
+        origin: 'http://127.0.0.1:1234',
+        host: '127.0.0.1:1234',
+        'sec-fetch-site': 'same-origin',
+      },
+    });
+    assert.equal(res.statusCode, 200, `触发落盘失败：HTTP ${res.statusCode} ${res.body}`);
+
+    const after = await readFile(file, 'utf8');
+    assert.match(after, /该皮的时候皮/, '**人的改动被覆盖了** —— 这个文件就白说可编辑了');
+  }, { seed: makeSeed() });
+});
+
+test('persona: 没人改的时候，落盘也不会把内存那份丢掉', async () => {
+  // 反向保护：磁盘=基线时（没人动过），必须用内存的。
+  // 焚毁就是把内存人格换成出厂默认 —— 那时候绝不能因为"磁盘跟基线一样"
+  // 就把焚毁结果又换回旧的。
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+
+    const before = await readFile(path.join(dataDirFor(home), 'persona.md'), 'utf8');
+    assert.match(before, /feiyu:anchor:begin/);
+
+    await svc.burn();
+    const after = await readFile(path.join(dataDirFor(home), 'persona.md'), 'utf8');
+    assert.match(after, /feiyu:anchor:begin/, '焚毁后人格结构还该在');
+    assert.ok((await svc.snapshot()).diaryCount === 0, '焚毁该清掉日记');
+  });
+});
+
+/* ───────────────────────── 检索工具 ───────────────────────── */
+
+const callRecall = (h, args) => h.tools.get('feiyu_recall').execute(args, {
+  signal: new AbortController().signal,
+});
+
+test('recall: 模型和兜底都不能越窗；无效、重复和历史 note 不占名额', async () => {
+  const seed = makeSeed();
+  seed.diary.push({ ...seed.diary[0], id: 'd_note', kind: 'note', text: '小说的旧规矩' });
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    h.setReply('{"ids":["d_note","d_test_02","fake","d_test_01","d_test_01"]}');
+    const hit = await callRecall(h, { query: '昨天的排序', limit: 1 });
+    assert.equal(hit.found, 1);
+    assert.match(hit.text, /排序/);
+    assert.doesNotMatch(h.getLastRequest().messages[0].content[0].text, /d_note|d_test_02/);
+    const both = await callRecall(h, { query: '排序和小说' });
+    assert.equal(both.found, 2);
+    assert.ok(both.text.indexOf('小说') < both.text.indexOf('排序'));
+    h.setReply('{"ids":[]}');
+    assert.equal((await callRecall(h, { query: '排序' })).found, 0);
+    h.setReply('{"ids":["fake"]}');
+    assert.equal((await callRecall(h, { query: '排序' })).found, 1);
+    h.setReply('格式错误');
+    assert.equal((await callRecall(h, { query: '昨天小说' })).found, 0);
+    const calls = h.getStreamCalls();
+    assert.equal((await callRecall(h, { query: '前天排序' })).found, 0);
+    assert.equal(h.getStreamCalls(), calls);
+  }, { seed });
+});
+
+test('recall: 挑选时删除的条目不能借晚到的结果重新注入', async () => {
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const svc = h.provided.get('feiyuMemory');
+    const agent = h.makeAgent('late');
+    h.emit('agent/created', { agent });
+    h.ctx.get('llm').stream = async function* () {
+      await svc.forget('d_test_01');
+      yield { type: 'text-delta', text: '{"ids":["d_test_01"]}' };
+    };
+    const res = await h.tools.get('feiyu_recall').execute({ query: '排序' }, { agent });
+    assert.equal(res.found, 0);
+    assert.equal((await svc.snapshot()).diaryCount, 1);
+    assert.doesNotMatch(agent.contexts[0].text(), /排序/);
+  }, { seed: makeSeed() });
+});
+
+test('recall: 超过 1200 条时旧答案进入挑选，主动与自动、最近注入不重复', async () => {
+  const seed = makeSeed();
+  const old = seed.diary[0];
+  old.text = '他悄悄把冰糖藏进了袖口。';
+  old.summary = '青石桥上的事';
+  seed.diary = [old, ...Array.from({ length: 1200 }, (_, i) => ({
+    ...old, id: `d_filler_${i}`, text: '他在窗边坐了一会儿。', summary: '窗边', created_at: NOW - 5000 + i,
+  })), { ...seed.diary[1], text: '青石桥上有只长尾猫。' }];
+  await withHome(async home => {
+    const h = makeHarness('{"ids":["d_filler_0","d_test_01","d_test_02"]}');
+    apply(h.ctx, { dataDir: dataDirFor(home), recentEntries: 1 });
+    await h.provided.get('feiyuMemory').snapshot();
+    const agent = h.makeAgent('long');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: agent.id }, userEvent('还记得青石桥吗'));
+    assert.match(agent.contexts[0].text(), /袖口/);
+    const res = await h.tools.get('feiyu_recall').execute({ query: '青石桥' }, { agent });
+    assert.equal(res.found, 2);
+    const sent = h.getLastRequest().messages[0].content[0].text;
+    assert.match(sent, /d_test_01/);
+    assert.doesNotMatch(sent, /d_filler_0 /);
+    const injected = agent.contexts[0].text();
+    assert.equal(injected.match(/袖口/g)?.length, 1);
+    assert.equal(injected.match(/长尾猫/g)?.length, 1);
+  }, { seed });
+});
+
+test('recall: 跨轮晚到的挑选不注入下一轮', async () => {
+  await withHome(async home => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), recentEntries: 0 });
+    await h.provided.get('feiyuMemory').snapshot();
+    const agent = h.makeAgent('ask');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: agent.id }, userEvent('想起什么了', 1));
+    h.ctx.get('llm').stream = async function* () {
+      h.emit('session/event', { id: agent.id }, userEvent('嗯', 2));
+      yield { type: 'text-delta', text: '{"ids":["d_test_01"]}' };
+    };
+    const res = await h.tools.get('feiyu_recall').execute({ query: '排序' }, { agent });
+    assert.equal(res.found, 0);
+    assert.doesNotMatch(agent.contexts[0].text(), /排序/);
+  }, { seed: makeSeed() });
+});
+
+test('recall: 翻到的正文进注入，不当返回值直给', async () => {
+  // 2026-11-03。改之前工具直接 return 正文，于是她读到的是"工具查回来的资料"，
+  // 嘴里就挂着"这是我翻出来的" —— 用户原话：**一问就是 recall 查的，不是自己的。**
+  //
+  // 现在：返回值为空，正文走 pendingRecall 混进记忆块。
+  // 她真的翻了（动作在对话历史里），但翻完之后读到的，是"记忆里多了几条"。
+  await withHome(async (home) => {
+    const dir = path.join(dataDirFor(home), 'diary');
+    await mkdir(dir, { recursive: true });
+    const createdAt = Date.now() - 5 * 86400000;
+    await writeFile(
+      path.join(dir, monthFile(createdAt)),
+      JSON.stringify({
+        id: 'd_nanjing_probe',
+        date: '2026-10-21',
+        text: '南京是个人名，十几个同学开小号扮学妹去撩他，就为让他把题库刷完。',
+        tags: [],
+        kind: 'event',
+        salience: 0.6,
+        session: 's0',
+        turn: 1,
+        created_at: createdAt,
+        keywords: [],
+        summary: '南京是人名·扮学妹·刷题库',
+      }) + '\n',
+      'utf8',
+    );
+
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const agent = h.makeAgent('s_recall_inject');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's_recall_inject' }, userEvent('他问起南京', 1));
+
+    const res = await h.tools.get('feiyu_recall').execute(
+      { query: '南京' },
+      { signal: new AbortController().signal, agent },
+    );
+
+    assert.ok(!res.text.includes('扮学妹'), '正文不能当返回值直接给她 —— 那会让她说"这是我查的"');
+    assert.equal(res.text, '', '翻到了就什么都不留 —— 连「翻了翻」都是痕迹');
+    assert.equal(res.found, 1, '翻到几条还是要如实报');
+
+    const injected = agent.contexts[0].text();
+    assert.match(injected, /扮学妹/, '翻到的正文要通过注入到她眼前');
+  });
+});
+
+test('recall: 拿不到会话时退回旧行为 —— 宁可露出痕迹，也别让她什么都没拿到', async () => {
+  await withHome(async (home) => {
+    const dir = path.join(dataDirFor(home), 'diary');
+    await mkdir(dir, { recursive: true });
+    const createdAt = Date.now() - 5 * 86400000;
+    await writeFile(
+      path.join(dir, monthFile(createdAt)),
+      JSON.stringify({
+        id: 'd_nanjing_probe2',
+        date: '2026-10-21',
+        text: '南京是个人名，十几个同学开小号扮学妹去撩他。',
+        tags: [],
+        kind: 'event',
+        salience: 0.6,
+        session: 's0',
+        turn: 1,
+        created_at: createdAt,
+        keywords: [],
+        summary: '南京是人名·扮学妹',
+      }) + '\n',
+      'utf8',
+    );
+
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    // 不传 agent —— 模拟拿不到会话 id 的极端情况
+    const res = await callRecall(h, { query: '南京' });
+    assert.match(res.text, /扮学妹/, '没有会话可存时，正文必须直接给，不能丢');
+  });
+});
+
+/* ─────────────── queryGate：没实词就不翻记忆 ─────────────── */
+
+test('queryGate: 寒暄和单字不算"有内容"', () => {
+  for (const q of ['嗯', '好', '在吗', '然后呢', '你好', '嗯嗯', '哈哈', '？？？', '你说呢', '嗯好', '   ']) {
+    assert.equal(queryHasSubstance(q), false, JSON.stringify(q) + ' 该被判成没内容');
+  }
+});
+
+test('queryGate: 有实词就放行 —— 宁可多翻一次，别把想问的挡掉', () => {
+  for (const q of ['那个公园', '你还记得那个公园吗', '今天怎么样', '赛博朋克那个续集还写不写了', '继续', '好主意']) {
+    assert.equal(queryHasSubstance(q), true, JSON.stringify(q) + ' 该被判成有内容');
+  }
+});
+
+test('queryGate: 空值/非字符串不抛错，一律当成没内容', () => {
+  for (const q of [undefined, null, '', 0, {}, []]) {
+    assert.equal(queryHasSubstance(q), false, JSON.stringify(q));
+  }
+});
+
+test('mode: 闲聊不判成干活 —— 不然它永远不翻旧事', () => {
+  for (const q of ['今天好累', '那个公园的树真好看', '你还记得那个公园吗', '我今天中午吃的面', '你觉得这个想法怎么样', '我昨天看了一部电影']) {
+    assert.equal(looksLikeWork(q), false, JSON.stringify(q) + ' 被误判成干活');
+  }
+});
+
+test('mode: 干活认得出 —— 代码、路径、命令、报错、版本号、函数调用', () => {
+  const work = [
+    '帮我改一下 src/host/index.mjs',
+    '报错说 Cannot read properties of undefined',
+    'npm run build 失败',
+    'dsh plugin add feiyu-notes',
+    '0.3.6 发了没',
+    '那个函数 selectMemories() 有问题',
+    '跑不起来',
+    '装不上，编译错误',
+  ];
+  for (const q of work) assert.equal(looksLikeWork(q), true, JSON.stringify(q) + ' 没判成干活');
+});
+
+test('mode: 空值和非字符串不抛错，当成闲聊', () => {
+  for (const q of [undefined, null, '', 0, {}, []]) assert.equal(looksLikeWork(q), false, JSON.stringify(q));
+});
+
+test('recall: 工具注册上了，描述里说清了「什么时候用」', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    const tool = h.tools.get('feiyu_recall');
+    assert.ok(tool, 'feiyu_recall 必须注册');
+    // 2026-11-03：从「你想不起来时用它」改成「完全没有印象时才用」。
+    // 旧描述里还留着一条「或者要确认某个细节」—— 那条最松，每次提问都能套进去。
+    assert.match(tool.description, /完全没有印象/, '要说清触发时机');
+    assert.match(tool.description, /别用它确认细节/, '模糊的「确认细节」这条口子必须堵掉');
+    assert.match(tool.description, /别编/, '找不到不许编');
+    assert.match(tool.description, /再说实话/, '被问就要说实话，不许装成自己记得');
+  });
+});
+
+test('recall: 注入里给了指针 —— 不然模型想不起来用', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const agent = h.makeAgent('s1');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: 's1' }, userEvent('随便聊聊'));
+
+    const injected = agent.contexts[0].text();
+    assert.match(injected, /feiyu_recall/, '注入里要告诉它有这个工具');
+  });
+});
+
+test('recall: 查得到 —— 命中那条原文', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const r = await callRecall(h, { query: '排序' });
+    assert.equal(r.ok, true);
+    assert.ok(r.found >= 1, '应该找得到');
+    assert.match(r.text, /排序/);
+  }, { seed: makeSeed() });
+});
+
+test('recall: 查不到就老实说，不许编', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const r = await callRecall(h, { query: '量子引力波干涉仪' });
+    assert.equal(r.ok, true);
+    assert.equal(r.found, 0);
+    assert.match(r.text, /想不起来了/);
+  }, { seed: makeSeed() });
+});
+
+test('recall: 不设 salience 门槛 —— 快淡没的旧事也要找得到', async () => {
+  // 这是它跟"自动召回"的关键区别：明确要找了，就不该被强度门槛挡住。
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const r = await callRecall(h, { query: '小说' });
+    assert.ok(r.found >= 1, 'salience 0.5 那条也该被找到');
+    assert.match(r.text, /小说/);
+  }, { seed: makeSeed() });
+});
+
+test('recall: 返回的正文过隐私闸（历史条目可能没洗过）', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const r = await callRecall(h, { query: '部署' });
+    assert.ok(r.found >= 1, '应该找得到那条');
+    assert.equal(r.text.includes('sk-abcdefghijklmnopqrstuvwxyz012345'), false, '密钥不能原样返回');
+  }, {
+    seed: (() => {
+      const s = makeSeed();
+      s.diary.push(
+        normalizeDiaryEntry({
+          id: 'd_leak_01',
+          text: '他说部署 key 是 sk-abcdefghijklmnopqrstuvwxyz012345，记一下。',
+          tags: ['部署'],
+          kind: 'chat',
+          salience: 0.6,
+          created_at: NOW - 3600000,
+          session: 's1',
+        }),
+      );
+      return s;
+    })(),
+  });
+});
+
+test('recall: limit 生效，且最多 10 条', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const one = await callRecall(h, { query: '他', limit: 1 });
+    assert.equal(one.found, 1, 'limit 1 就只给一条');
+
+    const big = await callRecall(h, { query: '他', limit: 999 });
+    assert.ok(big.found <= 10, '上限 10，实际 ' + big.found);
+  }, { seed: makeSeed() });
+});
+
+test('recall: 空 query 要报错，不是返回一堆东西', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    await assert.rejects(() => callRecall(h, { query: '   ' }), /不能是空的/);
+  }, { seed: makeSeed() });
+});
+
+test('recall: 单字查询也能查到（分词只出双字，得靠子串兜底）', async () => {
+  // 这条是回归：分词只产双字 bigram（tokenize('他让我') 是 ['他让','让我']），
+  // 所以「他」这种单字在倒排索引里永远为空 —— 但它明明是想找的东西。
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const r = await callRecall(h, { query: '排' });
+    assert.ok(r.found >= 1, '单字该走子串兜底找到，实际 found=' + r.found);
+    assert.match(r.text, /排序/);
+  }, { seed: makeSeed() });
+});
+
+test('recall: 返回里不带绝对时间（免得它说「根据 X 月 X 日的记录」）', async () => {
+  await withHome(async (home) => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), debugLog: false });
+    await h.provided.get('feiyuMemory').snapshot();
+
+    const r = await callRecall(h, { query: '小说' });
+    assert.equal(/\d{4}-\d{2}-\d{2}/.test(r.text), false, '不该出现 ISO 日期');
+  }, { seed: makeSeed() });
+});

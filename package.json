@@ -1,0 +1,70 @@
+{
+  "name": "feiyu-notes",
+  "version": "4.2.0",
+  "description": "DeepSeek Harness 的第一人称日记插件：自动记录对话片段，在新会话中找回相关旧事。",
+  "type": "module",
+  "license": "MIT",
+  "author": "xing-chen-d",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xingchen-c/dsh-feiyu-notes.git"
+  },
+  "homepage": "https://github.com/xingchen-c/dsh-feiyu-notes#readme",
+  "bugs": "https://github.com/xingchen-c/dsh-feiyu-notes/issues",
+  "exports": {
+    ".": "./src/host/index.mjs",
+    "./client": "./src/client/index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "locale",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "SPEC.md",
+    "docs/本地开发与验证.md",
+    "tools/README.md",
+    "tools/check-patch-yaml.mjs",
+    "tools/doctor.mjs",
+    "tools/fix-time-words.mjs",
+    "tools/preview-memory.mjs",
+    "tools/privacy-patterns.mjs",
+    "tools/render-diary.mjs"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.1.0 <5"
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-rc.1"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node tools/check-patch-yaml.mjs",
+    "doctor": "node tools/doctor.mjs",
+    "preview": "node tools/preview-memory.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "memory",
+    "recall",
+    "diary"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
