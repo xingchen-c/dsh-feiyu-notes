@@ -37,11 +37,11 @@ import {
 // 原来的 evaluateGate 那套关键词闸门拆了（见 turn-stopping 里的注释）。
 // SUPPRESS_RE 留着 —— "别记"是用户的控制，不是启发式。
 import { SUPPRESS_RE } from '../core/gate.mjs';
-import { buildIndex, searchScores, topHitScores, selectRecallPool, queryHasSubstance, looksLikeWork, parseTimeHint, DEFAULT_RECALL_OPTIONS } from '../core/recall.mjs';
+import { buildIndex, searchScores, topHitScores, recallWithLinks, selectRecallPool, queryHasSubstance, looksLikeWork, parseTimeHint, DEFAULT_RECALL_OPTIONS } from '../core/recall.mjs';
 import { overlap } from '../core/keywords.mjs';
 import { scrub } from '../core/privacy.mjs';
-import { renderMemoryBlock, DEFAULT_BUDGET } from '../core/persona.mjs';
-import { calendarDaysBetween, stripTimeWords, softWhen, dayLabel } from '../core/timeline.mjs';
+import { diaryBody, renderMemoryBlock, DEFAULT_BUDGET } from '../core/persona.mjs';
+import { calendarDaysBetween, softWhen, dayLabel } from '../core/timeline.mjs';
 import { renderDiaryFile } from '../core/render-diary.mjs';
 import { buildJudgeInput, parseVerdict, JUDGE_MAX_TOKENS } from '../core/judge.mjs';
 import { selectHandNotes, HANDNOTE_FILE, HANDNOTE_TEMPLATE } from '../core/handnote.mjs';
@@ -353,8 +353,9 @@ export function apply(ctx, rawConfig) {
   /** 倒排索引 —— 纯派生，每次加载档案后重建，不落盘 */
   let index = buildIndex([]);
   let ready = false;
-  /** 加载失败或连续写入失败时，暂停自动记录。 */
+  /** 连续写入失败只标记状态；加载失败另由 ready 阻止自动记录。 */
   let degraded = false;
+  let archiveGeneration = 0;
 
   /**
    * 日志出口。
@@ -496,6 +497,7 @@ export function apply(ctx, rawConfig) {
         lastOpenTurn: -Infinity,
         diaryCount: 0,
         lastShownTurn: new Map(),
+        visibleDiary: [],
         suppressed: false,
         /** 上下文刚被压缩过：下一轮要把最近的事整段重灌一次（免预算） */
         needsRecentReplay: false,
@@ -548,11 +550,12 @@ export function apply(ctx, rawConfig) {
    * `log()` 只在 debugLog 开着时才落盘，默认是关的。
    * 而"补了多少"这种事不能靠日志证明 —— 写进 manifest，任何时候都能查。
    */
-  let backfillRunning = false;
+  let backfillRunning = null;
   let backfillPaused = false;
   async function backfillSummaries(sessionId) {
-    if (backfillRunning || backfillPaused) return;
-    backfillRunning = true;
+    const generation = archiveGeneration;
+    if (backfillRunning === generation || backfillPaused) return;
+    backfillRunning = generation;
     try {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -578,7 +581,7 @@ export function apply(ctx, rawConfig) {
       //
       // 现在：进门第一件事就是写状态 + 立刻落盘。
       // 哪怕下一步就卡死，你也能从 manifest 里看到它走到哪儿了。
-      if (!await markBackfill(pending().length, 0, 'starting')) return;
+      if (!await markBackfill(pending().length, 0, 'starting', null, generation)) return;
 
       // 等 llm 和模型信息就绪
       //
@@ -589,13 +592,14 @@ export function apply(ctx, rawConfig) {
         const deadline = Date.now() + 120000;
         let waited = 0;
         for (;;) {
+          if (generation !== archiveGeneration) return;
           const llmNow = ctx.get('llm');
           const sel = ctx.get('agentDefaultModel')?.currentSelection?.() ?? undefined;
           const mdl = config.model || sel?.model;
           if (llmNow !== undefined && typeof sel?.provider === 'string' && typeof mdl === 'string') break;
           if (Date.now() > deadline) {
             warn('补总结：等了 2 分钟还没等到 llm 或模型信息，这次不补了');
-            await markBackfill(pending().length, 0, 'timeout', 'service_unavailable');
+            await markBackfill(pending().length, 0, 'timeout', 'service_unavailable', generation);
             return;
           }
           waited += 1;
@@ -603,13 +607,13 @@ export function apply(ctx, rawConfig) {
           await sleep(2000);
         }
       } catch (err) {
-        await markBackfill(pending().length, 0, 'error', 'service_unavailable');
+        await markBackfill(pending().length, 0, 'error', 'service_unavailable', generation);
         return;
       }
 
       const total = pending().length;
       if (total === 0) {
-        await markBackfill(total, 0, 'done');
+        await markBackfill(total, 0, 'done', null, generation);
         return;
       }
       log(`补总结：${total} 条还没有，后台分批补`);
@@ -617,6 +621,7 @@ export function apply(ctx, rawConfig) {
       let done = 0;
       let fails = 0;
       for (let round = 0; round < 160; round++) {
+        if (generation !== archiveGeneration) return;
         const todo = pending().slice(0, 5);
         if (todo.length === 0) break;
 
@@ -626,7 +631,7 @@ export function apply(ctx, rawConfig) {
         const model = config.model || selection?.model;
         if (llmP === undefined || typeof provider !== 'string' || typeof model !== 'string') {
           warn('补总结：模型信息中途没了，停手');
-          await markBackfill(total, done, 'stopped', 'service_unavailable');
+          await markBackfill(total, done, 'stopped', 'service_unavailable', generation);
           return;
         }
 
@@ -644,6 +649,7 @@ export function apply(ctx, rawConfig) {
         if (reason) map.clear();
         // 排队期间原文可能已被续写、删除或已有摘要。只在实际写入时核对。
         const saved = await persist(base => {
+          if (generation !== archiveGeneration) return null;
           for (const id of map.keys()) {
             const source = todo.find(e => e.id === id);
             if (!source) {
@@ -666,6 +672,7 @@ export function apply(ctx, rawConfig) {
           };
           return next;
         });
+        if (generation !== archiveGeneration) return;
         if (!saved) {
           diagnostics.summary = { total, done, state: 'error', reason: 'write_failed' };
           return;
@@ -676,12 +683,12 @@ export function apply(ctx, rawConfig) {
         done += map.size;
         if (pending().length) await sleep(map.size ? 1500 : 2000);
       }
-      await markBackfill(total, done, pending().length ? 'stopped' : 'done');
+      await markBackfill(total, done, pending().length ? 'stopped' : 'done', null, generation);
     } catch {
       const { total = 0, done = 0 } = diagnostics.summary ?? {};
-      await markBackfill(total, done, 'error', 'service_unavailable');
+      await markBackfill(total, done, 'error', 'service_unavailable', generation);
     } finally {
-      backfillRunning = false;
+      if (backfillRunning === generation) backfillRunning = null;
     }
   }
 
@@ -711,12 +718,14 @@ export function apply(ctx, rawConfig) {
     return base;
   }
 
-  async function markBackfill(total, done, state, reason = null) {
+  async function markBackfill(total, done, state, reason = null, generation = archiveGeneration) {
     const progress = { total, done, state, reason, at: Date.now() };
     const saved = await persist(base => {
+      if (generation !== archiveGeneration) return null;
       base.manifest.summary_backfill = progress;
       return base;
     });
+    if (generation !== archiveGeneration) return false;
     diagnostics.summary = saved ? progress : { total, done, state: 'error', reason: 'write_failed' };
     return saved;
   }
@@ -914,7 +923,7 @@ export function apply(ctx, rawConfig) {
   /** 连续写盘失败次数 —— 到 3 次就把 degraded 置真，让面板能看出来 */
   let writeFailures = 0;
 
-  function persist(change) {
+  function persist(change, onPublished) {
     if (!ready) return Promise.resolve(false);
     writeChain = writeChain
       .then(async () => {
@@ -936,6 +945,7 @@ export function apply(ctx, rawConfig) {
         if (change) for (const s of sessionStates.values()) s.renderCache = { turn: -1, text: '' };
         writeFailures = 0;
         degraded = false;
+        onPublished?.();
         await writeReadableDiary(merged);
         return true;
       })
@@ -1015,7 +1025,12 @@ export function apply(ctx, rawConfig) {
       //
       // 取的是 **events**，不是整个日记 —— 判断（`kind: "note"`）那一栏已经下线，不渲染。
       const recentCount = Number.isFinite(config.recentEntries) ? config.recentEntries : 8;
-      const recent = recentCount > 0 ? events.slice(-recentCount) : [];
+      const pinnedOnce = s.turn <= 1 || s.needsRecentReplay;
+      const window = recentCount > 0 ? events.slice(-Math.min(recentCount, 12)) : [];
+      const recent = window.filter(e => {
+        const last = s.lastShownTurn.get(e.id);
+        return pinnedOnce || last?.turn === s.turn || last?.text !== e.text;
+      });
       const recentIds = new Set(recent.map((e) => e.id));
 
       // ⚠️ **召回池里不能有「最近的事」那几条。**
@@ -1076,6 +1091,7 @@ export function apply(ctx, rawConfig) {
       const recallLimit = Number.isFinite(config.recallFanout) ? config.recallFanout : 15;
       /** @type {Array<{entry: object, score: number, sim: number, why: string}>} */
       const chosen = [];
+      const recentHits = [];
 
       // ── 她刚翻到的，排最前面 ──
       //
@@ -1093,18 +1109,29 @@ export function apply(ctx, rawConfig) {
       }
 
       if (chatty && chosen.length < recallLimit) {
-        const shown = new Set([...recentIds, ...chosen.map(c => c.entry.id)]);
-        const poolById = new Map(recallCandidates(events, query).filter(e => !shown.has(e.id)).map(e => [e.id, e]));
+        // 近期条目不抢检索名额，但只有免预算的整段重放才能保证它们真的在场。
+        const shown = new Set(chosen.map(c => c.entry.id));
+        if (pinnedOnce) for (const id of recentIds) shown.add(id);
+        const candidates = recallCandidates(events, query);
+        const poolById = new Map(candidates.filter(e => !recentIds.has(e.id) && !shown.has(e.id)).map(e => [e.id, e]));
         // 只留跟第一名接近的（相对门槛），否则会捞进一堆只撞上一个常用词的噪音。
         const hits = topHitScores(index, query, {
           allowedIds: new Set(poolById.keys()),
           limit: recallLimit - chosen.length,
           ratio: config.recallScoreRatio,
         });
-        for (const [id, sim] of hits) {
-          const entry = poolById.get(id);
-          chosen.push({ entry, score: sim, sim, why: '' });
+        const ranked = Array.from(hits, ([id, sim]) => ({ entry: poolById.get(id), sim }));
+        // 最近展示的后续也可能是唯一命中，沿它找前因，不抢普通旧事的相似度门槛。
+        if (recent.length) {
+          const visible = new Map(candidates.filter(e => recentIds.has(e.id)).map(e => [e.id, e]));
+          // 已在场的日记只要命中就能作短编号候选；小档案里共同话题的绝对分数往往很低。
+          for (const [id, sim] of topHitScores(index, query, { allowedIds: new Set(visible.keys()), floor: 0, ratio: config.recallScoreRatio })) {
+            const entry = visible.get(id);
+            recentHits.push(entry);
+            if (entry.link) ranked.push({ entry, sim });
+          }
         }
+        chosen.push(...recallWithLinks(candidates, ranked, query, recallLimit - chosen.length, shown));
       }
 
       // 手记是**只读**的，所以每轮都重新读一遍 —— 别的肥鱼或用户刚写进去的
@@ -1117,10 +1144,6 @@ export function apply(ctx, rawConfig) {
         // 读不到就当没有 —— 绝不因为手记坏了挡住记忆
       }
 
-      // 只有这两个时刻把「最近的事」整段重灌：**新会话第一轮**，或**刚被压缩过**。
-      // 其余每轮都不灌 —— 它已经进了历史，看得见，再灌一遍就是重复占地方。
-      const pinnedOnce = s.turn <= 1 || s.needsRecentReplay;
-
       const rendered = renderMemoryBlock({
         persona: archive.persona,
         relationship: { ...archive.relationship, since: archive.manifest.created_at },
@@ -1128,21 +1151,14 @@ export function apply(ctx, rawConfig) {
         recent,
         recalled: chosen,
         handNotes,
-        // ── 「最近的事」什么时候整段重灌（免预算）──
-        //
-        // 只有两个时刻：**新会话第一轮**（上下文是空的，这 8 条是唯一告诉它
-        // "我们上次在干什么"的东西），和**上下文刚被压缩之后**（聊天记录被压掉了，
-        // 这 8 条还在）。其余每轮都不灌 —— 它已经进了历史，看得见。
-        //
-        // 2026-10-27 改。之前是每轮常驻、跟别人抢预算，实测最惨时准备 8 条只进来 1 条，
-        // 而且那 8 条全是"我们刚才在讨论插件"的会议纪要 —— 八条零个日子。
+        // 首轮和压缩后重放完整窗口，普通轮增量计入预算。
         pinRecent: pinnedOnce,
         // 这句是给检索工具留的指针。**只注册工具不够** ——
         // 工具一多就被淹，模型急起来想不起去查。这句在「帧」里、不进预算池，
         // 所以不会像栏目那样被裁掉。
         //
         // 2026-10-27：给 `feiyu_note` 的那半句删了 —— 工具本身也下线了。
-        handNoteHint: `手上的记忆里真没有，才用 ${RECALL_TOOL_NAME} 去翻。那是最后一招。`,
+        handNoteHint: `日记只说明当时的事，以后来的明确更正和眼前的话为准。手上的记忆里真没有，才用 ${RECALL_TOOL_NAME} 去翻。那是最后一招。`,
         includePersona: config.includePersona,
         budget: config.budgetTokens,
         // 召回那栏能渲染几条。默认值跟上面捞的条数同一个数 ——
@@ -1151,6 +1167,14 @@ export function apply(ctx, rawConfig) {
         now: Date.now(),
       });
       text = rendered.text;
+      const displayed = e => rendered.shownIds.has(e.id);
+      const shown = new Map();
+      for (const e of window) {
+        if (displayed(e)) shown.set(e.id, { turn: s.turn, text: e.text });
+        else if (s.lastShownTurn.has(e.id)) shown.set(e.id, s.lastShownTurn.get(e.id));
+      }
+      s.lastShownTurn = shown;
+      s.visibleDiary = [...chosen.map(c => c.entry), ...recentHits].filter(displayed);
       // 重灌只用一次：这一轮灌过，下一轮就回到"不灌"。
       // 不在这里清的话，压缩一次会永远灌下去 —— 那又变回"每轮常驻"了。
       if (pinnedOnce) s.needsRecentReplay = false;
@@ -1250,6 +1274,7 @@ export function apply(ctx, rawConfig) {
         s.turn += 1;
         s.hasUserInput = true;
         s.lastUserSeq = event.seq;
+        s.visibleDiary = [];
         s.renderCache = { turn: -1, text: '' }; // 新一轮，作废缓存
         if (s.suppressed || SUPPRESS_RE.test(text)) {
           s.suppressed = true;
@@ -1392,6 +1417,7 @@ export function apply(ctx, rawConfig) {
     queue.push({
       sessionId, cancelled: false, turn: s.turn, said: s.lastUserText,
       recent, currentStart: s.transcript.length,
+      visibleDiary: s.visibleDiary,
     });
     s.transcript = recent.slice(-12);
     if (draining) return;
@@ -1475,7 +1501,7 @@ export function apply(ctx, rawConfig) {
     try {
       // 本地加的观测行：确认这个事件到底有没有来。debugLog 关着时是空操作。
       log(`回合结束：ready=${ready} degraded=${degraded}`);
-      if (!config.enabled || !ready || degraded) return;
+      if (!config.enabled || !ready) return;
       const id = agent?.id;
       if (typeof id !== 'string') return;
 
@@ -1560,11 +1586,9 @@ export function apply(ctx, rawConfig) {
     //
     // 固化每次看"最后 12 条消息"，越往后素材越全 —— 同一段对话会被续着写
     // 成 138 / 232 / 309 字三张快照，讲的是同一件事，占掉「最近的事」三个位。
-    // 所以：同一个 session、轮数差在窗口内、而且还没到 appendMaxChars，
-    // 就把上一条一起给模型，让它只写"多出来的那部分"。
+    // 同会话、轮数差在窗口内就给出上一条。跨日或超长的增量会另记为后续。
     // 默认从 4 调到 20（2026-10-27）。4 轮太窄：实测五分钟里写了三条同一件事。
     const appendWindow = Number.isFinite(config.appendWindowTurns) ? config.appendWindowTurns : 20;
-    const appendMax = DEFAULT_CONSOLIDATION.appendMaxChars;
     const lastEvent = [...archive.diary]
       .reverse()
       .find((e) => e.kind !== 'note' && e.session === sessionId);
@@ -1572,8 +1596,7 @@ export function apply(ctx, rawConfig) {
       lastEvent &&
       Number.isFinite(lastEvent.turn) &&
       turn > lastEvent.turn &&
-      turn - lastEvent.turn <= appendWindow &&
-      lastEvent.text.length < appendMax
+      turn - lastEvent.turn <= appendWindow
         ? lastEvent
         : null;
     // 两种都打 —— 下次一眼看出是"没找到可续的"还是"找到了但模型不听话"
@@ -1583,11 +1606,23 @@ export function apply(ctx, rawConfig) {
         : `续写判断：没有可续的（最后一条事件 turn=${lastEvent?.turn ?? "—"}，本轮 turn=${turn}）`,
     );
 
-    const references = archive.diary.slice(-5).filter(e => e.session === sessionId && e.kind !== 'note' && e !== extendTarget);
+    // 编号只对应这次请求。跨会话只取本轮实际召回过的短摘录，不另查其他对话。
+    const references = extendTarget ? [extendTarget] : [];
+    const local = archive.diary.filter(e => e.session === sessionId && e.kind !== 'note').slice(-5).reverse();
+    for (const entry of [...job.visibleDiary, ...local]) {
+      if (references.length >= 6) break;
+      if (!references.some(e => e.id === entry.id) && archive.diary.some(e => e.id === entry.id && e.text === entry.text)) {
+        references.push(entry);
+      }
+    }
+    const offset = extendTarget ? 1 : 0;
     const built = buildConsolidationInput({
       transcript,
       relationship: { nickname: cleanForModel(archive.relationship.nickname) },
-      recentDiary: references.map(e => `- ${cleanForModel(e.summary || e.text)}`).join('\n'),
+      recentDiary: references.slice(offset).map((e, i) => {
+        const excerpt = e.session === sessionId ? e.summary || e.text : diaryBody(e).slice(0, 80);
+        return `[${i + offset + 1}] ${cleanForModel(excerpt).replace(/\s+/g, ' ')}`;
+      }).join('\n'),
       extend: extendTarget && { text: cleanForModel(extendTarget.text) },
     });
 
@@ -1647,14 +1682,16 @@ export function apply(ctx, rawConfig) {
     const saved = await persist(base => {
       // 等待模型或排队写盘期间，用户可能已经删掉这次固化的素材。
       if (job.cancelled || references.some(e => base.manifest.deleted_ids.includes(e.id))) return null;
-      if (extendTarget && !base.diary.some(e => e.id === extendTarget.id && e.text === extendTarget.text)) return null;
+      const verified = references.map(ref => base.diary.find(e => e.id === ref.id && e.text === ref.text) ?? null);
+      if (extendTarget && !verified[0] && parsed.diary?.append) return null;
       applied = applyConsolidation(base, parsed, {
         now: Date.now(),
         session: sessionId,
         said,
         sessionDiaryCount: s.diaryCount,
         sessionTurn: turn,
-        extendId: extendTarget ? extendTarget.id : undefined,
+        references: verified,
+        extendId: extendTarget && verified[0] ? extendTarget.id : undefined,
       }, {
         minSalience: config.minSalience,
         thirdPartyRedaction: config.thirdPartyRedaction,
@@ -1689,6 +1726,7 @@ export function apply(ctx, rawConfig) {
         s.lastUserText = '';
         s.turnMessages = [];
         s.transcript = [];
+        s.visibleDiary = [];
       }
     }
   }
@@ -1711,22 +1749,41 @@ export function apply(ctx, rawConfig) {
     if (typeof id !== 'string' || id === '') return false;
     const entry = archive.diary.find(e => e.id === id);
     if (!entry) return false;
-    const saved = await persist(base => withoutEntry(base, id));
+    const generation = archiveGeneration;
+    const saved = await persist(base => {
+      if (generation !== archiveGeneration || !base.diary.some(e => e.id === id)) return null;
+      return withoutEntry(base, id);
+    }, () => {
+      if (entry.session) discardRecordings(entry.session);
+      for (const s of sessionStates.values()) {
+        // 待注入的是整组展开结果：被删的可能是没进最终名额的中间节点。
+        s.pendingRecall = [];
+        s.visibleDiary = [];
+        s.lastShownTurn.delete(id);
+      }
+    });
+    if (saved === null) return false;
     if (!saved) throw new Error(FORGET_WRITE_ERROR);
-    if (entry.session) discardRecordings(entry.session);
-    for (const s of sessionStates.values()) {
-      s.pendingRecall = s.pendingRecall.filter(c => c.entry.id !== id);
-    }
     return true;
   }
 
   function withoutEntry(source, id) {
     const tombstones = new Set(source.manifest.deleted_ids ?? []);
     tombstones.add(id);
+    const relationship = { ...source.relationship };
+    if (relationship.nickname_source?.id === id) {
+      relationship.nickname = '';
+      delete relationship.nickname_source;
+    }
     return {
       ...source,
       manifest: { ...source.manifest, deleted_ids: [...tombstones] },
-      diary: source.diary.filter((e) => e.id !== id),
+      relationship,
+      diary: source.diary.filter(e => e.id !== id).map(e => {
+        if (e.link?.id !== id) return e;
+        const { link, ...entry } = e;
+        return entry;
+      }),
     };
   }
 
@@ -1783,12 +1840,30 @@ export function apply(ctx, rawConfig) {
         if (mode === 'replace') return incoming;
         // 合并仅恢复包中实际存在的条目，不用外部墓碑删除本地日记。
         const incomingIds = new Set(incoming.diary.map(e => e.id));
-        const merged = mergeArchives(base, incoming);
+        const merged = mergeArchives(base, incoming, { warnings });
         merged.manifest.deleted_ids = base.manifest.deleted_ids.filter(id => !incomingIds.has(id));
         return merged;
+      }, () => {
+        if (mode === 'replace') {
+          archiveGeneration += 1;
+          discardRecordings();
+          backfillPaused = false;
+          diagnostics.summary = null;
+          for (const s of sessionStates.values()) {
+            s.diaryCount = 0;
+            s.lastShownTurn = new Map();
+            s.visibleDiary = [];
+            s.lastOpenTurn = -Infinity;
+            s.needsRecentReplay = false;
+            s.lastReplayCompactionId = undefined;
+          }
+        }
+        for (const s of sessionStates.values()) {
+          s.pendingRecall = [];
+          s.pendingRecallTurn = -1;
+        }
       });
       if (!saved) throw new Error('档案写入失败，未能完成导入');
-      for (const s of sessionStates.values()) s.pendingRecall = [];
       return { warnings, diaryCount: archive.diary.length, mode };
     },
     /** 一键焚毁：清空全部记忆，不可恢复 */
@@ -2099,6 +2174,7 @@ export function apply(ctx, rawConfig) {
    * 空数组表示确实没有命中，null 表示挑选失败，需要本地检索。
    */
   async function pickBySummary(query, limit, sessionId, candidates) {
+    const generation = archiveGeneration;
     if (!candidates.length) return [];
     const llmP = ctx.get('llm');
     if (llmP === undefined) return null;
@@ -2156,8 +2232,12 @@ export function apply(ctx, rawConfig) {
     const allowed = new Set(pool.map(e => e.id));
     const ids = reason ? [] : [...new Set(parsed.ids.filter(id => allowed.has(id)))];
     if (!reason && parsed.ids.length && !ids.length) reason = 'id_mismatch';
-    recordTask(run, reason);
-    await persist(base => markPick(base, pool.length, lines.length, run.usage));
+    if (generation !== archiveGeneration) return [];
+    await persist(base => {
+      if (generation !== archiveGeneration) return null;
+      recordTask(run, reason);
+      return markPick(base, pool.length, lines.length, run.usage);
+    });
     return reason ? null : ids.slice(0, limit);
   }
 
@@ -2229,8 +2309,9 @@ export function apply(ctx, rawConfig) {
             // 代价：每次调工具多一次模型请求。只有她判断"这是往事"时才会发生，
             // 平时是零。
             const candidates = recallCandidates(archive.diary, query).sort((a, b) => a.created_at - b.created_at);
+            const generation = archiveGeneration;
             const picked = await pickBySummary(query, Math.min(limit, 3), sid, candidates);
-            if (turn !== st?.turn) return { ok: true, found: 0, text: '' };
+            if (generation !== archiveGeneration || turn !== st?.turn) return { ok: true, found: 0, text: '' };
             // 模型等待期间可能删除或续写过；只认看过且正文仍相同的候选。
             const source = new Map(candidates.map(e => [e.id, e]));
             const byId = new Map(archive.diary.filter(e => e.kind !== 'note' && source.get(e.id)?.text === e.text)
@@ -2292,11 +2373,11 @@ export function apply(ctx, rawConfig) {
             const MAX_CHARS = 2000;
             const pickedEntries = [];
             let used = 0;
-            for (const { entry, sim } of ranked) {
+            for (const { entry, sim, why } of recallWithLinks([...byId.values()], ranked, query, limit)) {
               // 跟注入走同一个隐私闸 —— 历史条目里可能还有没洗过的东西
               const clean = scrub(entry.text, { thirdParty: false }).text;
               if (used + clean.length > MAX_CHARS && pickedEntries.length > 0) break;
-              pickedEntries.push({ entry: { ...entry, text: clean }, score: sim, sim, why: '' });
+              pickedEntries.push({ entry: { ...entry, text: clean }, score: sim, sim, why });
               used += clean.length;
             }
 
@@ -2304,10 +2385,10 @@ export function apply(ctx, rawConfig) {
               // 拿不到会话（极端情况）→ 退回旧行为，别让她什么都拿不到
               log('检索：拿不到会话 id，直接返回正文');
               const now0 = Date.now();
-              const lines = pickedEntries.map(({ entry }) => {
+              const lines = pickedEntries.map(({ entry, why }) => {
                 // 跟注入那一栏用同一个时间尺子（dayLabel），别一个模糊一个精确
                 const when = dayLabel(entry.created_at, now0);
-                return `- ${when === '' ? entry.text : `${when}：${entry.text}`}`;
+                return `- ${when ? `${when}：` : ''}${why ? `【${why}】` : ''}${entry.text}`;
               });
               return { ok: true, found: lines.length, text: lines.join('\n') || '想不起来了。' };
             }

@@ -8,12 +8,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, mkdir, writeFile, readFile, stat } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, watch } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { apply } from '../src/host/index.mjs';
-import { archiveToFiles, createEmptyArchive, ensurePersonaStructure, normalizeDiaryEntry, packArchive } from '../src/core/archive.mjs';
+import { archiveToFiles, createEmptyArchive, ensurePersonaStructure, normalizeDiaryEntry, packArchive, entryRef } from '../src/core/archive.mjs';
 import { zipSync } from '../src/core/zip.mjs';
 import { queryHasSubstance, looksLikeWork } from '../src/core/recall.mjs';
 
@@ -491,7 +491,7 @@ test('host: 用户纠错 → 开闸 → 固化 → 写进档案 → 下次注入
     assert.equal(snap.diary.length, 1);
     assert.equal(snap.diary[0].kind, 'failure');
     assert.equal(snap.diary[0].session, 's1');
-    assert.equal(snap.relationship.nickname, '肥鱼');
+    assert.equal(snap.relationship.nickname, '', '招呼不代表起名');
     // 2026-10-27：traits 停止产出 —— 「他是什么样的人」交给读日记的模型自己判断，
     // 插件不再先嚼一遍。所以这里断言它**没有**被写进去。
     assert.equal(snap.relationship.traits.length, 0, 'traits 不再写入');
@@ -593,13 +593,14 @@ test('host: 当面叫我的昵称不变成某人，签名、第三方和臆造�
       return svc.snapshot();
     };
     const first = await say('小肥鱼，摸摸头。朋友叫张三。', 1);
-    assert.equal(first.relationship.nickname, '小肥鱼');
+    assert.equal(first.relationship.nickname, '');
     assert.equal(first.diary[0].text, '他摸摸头叫我小肥鱼。朋友叫[某人]。');
     assert.equal(first.diary[0].summary, '叫小肥鱼。朋友叫[某人]。');
-    assert.deepEqual(agent.contexts[0].text().match(/用户管我叫「[^」]+」/g), ['用户管我叫「小肥鱼」']);
-    h.setReply(JSON.stringify({ diary: { append: '他又摸摸头叫小肥鱼。' }, relationship: { nickname: '张三' } }));
+    assert.doesNotMatch(agent.contexts[0].text(), /用户管我叫/);
+    h.setReply(JSON.stringify({ diary: { append: '他又摸摸头叫小肥鱼。' }, relationship: { nickname: '小肥鱼' } }));
     const next = await say('我叫张三。以后还叫你小肥鱼。', 2);
     assert.equal(next.relationship.nickname, '小肥鱼');
+    assert.deepEqual(next.relationship.nickname_source, entryRef(next.diary[0]));
     assert.match(next.diary[0].text, /摸摸头叫小肥鱼。$/);
     const request = h.getLastRequest().messages[0].content[0].text;
     assert.match(request, /还叫你小肥鱼/);
@@ -630,7 +631,11 @@ test('host: 新起名透传，旧昵称不被否定句或产品名替换，重�
     const restarted = await seededHarness(home);
     const snap = await restarted.provided.get('feiyuMemory').snapshot();
     assert.equal(snap.relationship.nickname, '小肥鱼');
-    assert.equal(snap.diary[0].text, text);
+    assert.equal(snap.diary.at(-1).text, text);
+    assert.equal(snap.relationship.nickname_source.id, snap.diary[0].id);
+    const svc = restarted.provided.get('feiyuMemory');
+    await svc.forget(snap.diary[0].id);
+    assert.equal((await svc.snapshot()).relationship.nickname, '');
   });
 });
 
@@ -929,6 +934,159 @@ test('host: 同一轮内多次 assemble 拿到完全相同的文本（不换着�
   );
 });
 
+test('host: 最近的日记只补新增和续写，成功压缩后恢复完整窗口', async () => {
+  const seed = createEmptyArchive(NOW);
+  seed.diary.push(normalizeDiaryEntry({ id: 'd_sky', text: '在山顶看到了北斗七星。', summary: '观星', created_at: NOW - 1000 }));
+  await withHome(async home => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), recentEntries: 3, recallFanout: 0 });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    const agent = h.makeAgent('delta');
+    h.emit('agent/created', { agent });
+    const render = () => agent.contexts[0].text();
+    const start = seq => h.emit('session/event', { id: agent.id }, userEvent('帮我写个 Java 方法', seq));
+    start(1);
+    assert.match(render(), /北斗七星/);
+    start(2);
+    assert.doesNotMatch(render(), /北斗七星/);
+    h.setReply(JSON.stringify({ diary: { text: '码头的船开了。', summary: '启航' } }));
+    h.emit('agent/turn-stopping', { agent });
+    await svc.snapshot();
+    start(3);
+    assert.match(render(), /码头/);
+    assert.doesNotMatch(render(), /北斗七星/);
+    h.setReply(JSON.stringify({ diary: { append: '他还听见了汽笛声。' } }));
+    h.emit('agent/turn-stopping', { agent });
+    await svc.snapshot();
+    start(4);
+    assert.match(render(), /汽笛声/);
+    start(5);
+    assert.doesNotMatch(render(), /码头|北斗七星|汽笛声/);
+    h.emit('session/event', { id: agent.id }, { type: 'compaction/end', data: { compactionId: 'replay' } });
+    assert.match(render(), /汽笛声[\s\S]*北斗七星/);
+  }, { seed });
+});
+
+test('host: 本轮可见旧事用短编号关联，重启后从旧措辞找回更正与后续，主动翻阅也遵守条数', async () => {
+  const seed = createEmptyArchive(NOW);
+  const original = normalizeDiaryEntry({ id: 'd_old', text: '他说面试焦虑时，直接给他建议。', session: 'old', created_at: NOW - 86400000 });
+  seed.diary.push(original);
+  for (const text of ['散步沿着河岸。', '枝头梅花开了。', '收音机响了。']) {
+    seed.diary.push(normalizeDiaryEntry({ id: `d_filler_${seed.diary.length}`, text, summary: text, created_at: NOW - 10000 + seed.diary.length }));
+  }
+  await withHome(async home => {
+    const load = async (id, recallFanout) => {
+      const h = makeHarness();
+      apply(h.ctx, { dataDir: dataDirFor(home), recentEntries: 0, recallFanout, recallScoreRatio: 0.7 });
+      const svc = h.provided.get('feiyuMemory');
+      await svc.snapshot();
+      const agent = h.makeAgent(id);
+      h.emit('agent/created', { agent });
+      return { h, agent, svc };
+    };
+    const { h, agent, svc } = await load('next', 3);
+    h.emit('session/event', { id: agent.id }, userEvent('面试焦虑时，我改主意了，先听我说完。'));
+    assert.match(agent.contexts[0].text(), /直接给他建议/);
+    h.setReply(JSON.stringify({ diary: { text: '他改口了，聊到面试还是先听他说完，不想一开口就听建议。', summary: '先听完', link: { type: 'correction', target: 1 } } }));
+    h.emit('agent/turn-stopping', { agent });
+    const corrected = (await svc.snapshot()).diary.at(-1);
+    const prompt = h.requests.find(r => r.purpose === 'feiyu-notes-consolidate').messages[0].content[0].text;
+    assert.match(prompt, /\[1\].*直接给他建议/);
+    assert.doesNotMatch(prompt, /d_old|收音机|散步|梅花/);
+    assert.deepEqual(corrected.link, { type: 'correction', ...entryRef(original) });
+    h.emit('session/event', { id: agent.id }, userEvent('后来拿到录用通知了。', 2));
+    h.setReply(JSON.stringify({ diary: { text: '等来的录用通知让他松了口气。', summary: '录用', link: { type: 'followup', target: 1 } } }));
+    h.emit('agent/turn-stopping', { agent });
+    assert.deepEqual((await svc.snapshot()).diary.at(-1).link, { type: 'followup', ...entryRef(corrected) });
+
+    const after = await load('restart', 3);
+    const query = '我又开始面试焦虑了';
+    after.h.emit('session/event', { id: after.agent.id }, userEvent(query));
+    const text = after.agent.contexts[0].text();
+    assert.match(text, /【更正】.*先听他说完/);
+    assert.match(text, /【当时的说法】.*直接给他建议/);
+    assert.match(text, /【后续】.*录用通知/);
+    after.h.setReply('{"ids":["d_old"]}');
+    const tool = after.h.tools.get('feiyu_recall');
+    const current = await tool.execute({ query, limit: 1 }, {});
+    assert.equal(current.found, 1);
+    assert.match(current.text, /先听他说完/);
+    const history = await tool.execute({ query: '面试焦虑最早怎么说的', limit: 1 }, {});
+    assert.match(history.text, /直接给他建议/);
+    await after.svc.forget(corrected.id);
+    assert.doesNotMatch(after.agent.contexts[0].text(), /先听他说完|录用通知/);
+  }, { seed });
+});
+
+test('host: 小档案中最近的面试安排可跨会话关联，未命中的近期日记不进入写作', async () => {
+  const seed = createEmptyArchive(NOW);
+  const source = normalizeDiaryEntry({ id: 'd_first', text: '他说周三要去面试。', summary: '出门', created_at: NOW - 1000 });
+  seed.diary.push(source, normalizeDiaryEntry({ id: 'd_second', text: '窗边有一盆兰花。', summary: '兰花', created_at: NOW - 500 }));
+  await withHome(async home => {
+    const h = makeHarness(JSON.stringify({ diary: {
+      text: '通知改到了周五。', summary: '改期', link: { type: 'correction', target: 1 },
+    } }));
+    apply(h.ctx, { dataDir: dataDirFor(home), recentEntries: 3 });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    const agent = h.makeAgent('another');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: agent.id }, userEvent('面试改到周五了。'));
+    assert.match(agent.contexts[0].text(), /兰花[\s\S]*周三/);
+    h.emit('agent/turn-stopping', { agent });
+    assert.deepEqual((await svc.snapshot()).diary.at(-1).link, { type: 'correction', ...entryRef(source) });
+    const prompt = h.getLastRequest().messages[0].content[0].text;
+    assert.match(prompt, /\[1\].*周三/);
+    assert.doesNotMatch(prompt, /兰花/);
+  }, { seed });
+});
+
+test('host: 普通轮近期更正若可能被裁掉，召回仅一条也先留更正', async () => {
+  const seed = createEmptyArchive(NOW);
+  const old = normalizeDiaryEntry({ id: 'd_old', text: '他说面试焦虑时，直接给他建议。', created_at: NOW - 4000 });
+  seed.diary.push(old, normalizeDiaryEntry({
+    id: 'd_change', text: '他改口了，聊到面试还是先听他说完，不想一开口就听建议。',
+    created_at: NOW - 3000, link: { type: 'correction', ...entryRef(old) },
+  }));
+  for (const [i, body] of ['路边的野花开了。', '溪水从山间流过。'].entries()) {
+    seed.diary.push(normalizeDiaryEntry({ id: `d_filler_${i}`, text: body.repeat(50), created_at: NOW - 2000 + i }));
+  }
+  await withHome(async home => {
+    const h = makeHarness();
+    apply(h.ctx, { dataDir: dataDirFor(home), recentEntries: 3, recallFanout: 1, budgetTokens: 800 });
+    await h.provided.get('feiyuMemory').snapshot();
+    const agent = h.makeAgent('short-budget');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: agent.id }, userEvent('你好'));
+    h.emit('session/event', { id: agent.id }, userEvent('我又开始面试焦虑了', 2));
+    const text = agent.contexts[0].text();
+    assert.match(text, /【更正】.*先听他说完/);
+    assert.doesNotMatch(text, /直接给他建议/);
+  }, { seed });
+});
+
+test('host: 主动翻阅后删除中间日记，不能再展示已经断开的前因后续', async () => {
+  const seed = createEmptyArchive(NOW);
+  for (const [i, text] of ['原定周三面试。', '改到周五了。', '收到录用通知。'].entries()) {
+    const link = i && { type: i === 1 ? 'correction' : 'followup', ...entryRef(seed.diary.at(-1)) };
+    seed.diary.push(normalizeDiaryEntry({ id: `d_${i}`, text, link, created_at: NOW - 3000 + i }));
+  }
+  await withHome(async home => {
+    const h = makeHarness('{"ids":["d_0"]}');
+    apply(h.ctx, { dataDir: dataDirFor(home), recentEntries: 0 });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    const agent = h.makeAgent('pending');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: agent.id }, userEvent('你好'));
+    const reply = await h.tools.get('feiyu_recall').execute({ query: '面试' }, { agent });
+    assert.equal(reply.found, 3);
+    assert.equal(await svc.forget('d_1'), true);
+    assert.doesNotMatch(agent.contexts[0].text(), /【当时的说法】|【后续】|周五|录用通知/);
+  }, { seed });
+});
+
 test('host: 闲聊时真的会翻出旧事', async () => {
   await withHome(
     async (home) => {
@@ -1025,6 +1183,62 @@ test('host: enabled=false 时彻底不工作', async () => {
     assert.equal(h.getStreamCalls(), 0);
     assert.equal(agent.contexts[0].text(), '');
   });
+});
+
+test('host: 写入隔离 连续写失败后普通有效轮自动恢复，静默与别记轮不重试', async () => {
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const svc = h.provided.get('feiyuMemory');
+    const agent = h.makeAgent('write-recovery');
+    h.setReply(JSON.stringify({ diary: { text: '我和他在湖边看鸭子。', summary: '湖边看鸭子', salience: 0.8 } }));
+    const block = path.join(dataDirFor(home), `manifest.json.tmp-${process.pid}`);
+    await mkdir(block);
+    for (let seq = 1; seq <= 3; seq++) {
+      h.emit('session/event', { id: agent.id }, userEvent(`今天在湖边看鸭子${seq}`, seq));
+      h.emit('agent/turn-stopping', { agent });
+      const snap = await svc.snapshot();
+      assert.equal(snap.diaryCount, 0);
+      assert.equal(snap.diagnostics.lastRecord, 'write_failed');
+      assert.equal(snap.degraded, seq === 3);
+    }
+    const calls = h.getJudgeCalls();
+    h.emit('agent/turn-stopping', { agent });
+    h.emit('session/event', { id: agent.id }, userEvent('这轮别记', 4));
+    h.emit('agent/turn-stopping', { agent });
+    await svc.snapshot();
+    assert.equal(h.getJudgeCalls(), calls);
+    await rm(block, { recursive: true });
+    h.emit('session/event', { id: agent.id }, userEvent('傍晚又在湖边看见鸭子了', 5));
+    h.emit('agent/turn-stopping', { agent });
+    const recovered = await svc.snapshot();
+    assert.equal(h.getJudgeCalls(), calls + 1);
+    assert.equal(recovered.diaryCount, 1);
+    assert.equal(recovered.degraded, false);
+    assert.equal(recovered.diagnostics.lastRecord, 'saved');
+    const restarted = (await seededHarness(home)).provided.get('feiyuMemory');
+    assert.equal((await restarted.snapshot()).diary[0].text, recovered.diary[0].text);
+  });
+});
+
+test('host: 写入隔离 加载损坏后普通有效轮仍保护原件', async () => {
+  await withHome(async home => {
+    const file = path.join(dataDirFor(home), 'diary', monthFile());
+    const original = await readFile(file, 'utf8') + '{"id":"broken';
+    await writeFile(file, original);
+    const h = await seededHarness(home);
+    const svc = h.provided.get('feiyuMemory');
+    const agent = h.makeAgent('broken-load');
+    for (let seq = 1; seq <= 4; seq++) {
+      h.emit('session/event', { id: agent.id }, userEvent('今天在湖边看鸭子', seq));
+      h.emit('agent/turn-stopping', { agent });
+      await svc.snapshot();
+    }
+    const snap = await svc.snapshot();
+    assert.equal(snap.ready, false);
+    assert.equal(snap.degraded, true);
+    assert.equal(h.requests.length, 0);
+    assert.equal(await readFile(file, 'utf8'), original);
+  }, { seed: makeSeed() });
 });
 
 /* ───────────────────────── 服务面 ───────────────────────── */
@@ -1160,6 +1374,119 @@ test('host: 缺少月份文件的可解压包不能覆盖原档案', async () =>
     assert.equal((await svc.snapshot()).diaryCount, 2);
   }, { seed: makeSeed() });
 });
+
+for (const succeeds of [true, false]) {
+  test(`host: 写入隔离 替换${succeeds ? '成功取消' : '失败保留'}无旧日记引用的固化、队列和对话`, async () => {
+    await withHome(async home => {
+      const h = await seededHarness(home);
+      const svc = h.provided.get('feiyuMemory');
+      const agent = h.makeAgent('replace-session');
+      const speak = (text, seq) => {
+        h.emit('session/event', { id: agent.id }, userEvent(text, seq));
+        h.emit('agent/turn-stopping', { agent });
+      };
+      h.setReply(JSON.stringify({ diary: { text: '我和他在湖边看鸭子。', summary: '看鸭子', salience: 0.8 } }));
+      const llm = h.ctx.get('llm');
+      const stream = llm.stream;
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      let started;
+      const pending = new Promise(resolve => { started = resolve; });
+      llm.stream = async function* (opts) {
+        if (opts.purpose === 'feiyu-notes-consolidate') {
+          started();
+          await gate;
+        }
+        yield* stream(opts);
+      };
+      speak('替换前的湖边旧话甲', 1);
+      await pending;
+      speak('替换前的湖边旧话乙', 2);
+      h.emit('session/event', { id: agent.id }, userEvent('替换前未收尾的旧话丙', 3));
+      const incoming = createEmptyArchive(NOW);
+      incoming.diary = [normalizeDiaryEntry({
+        id: 'd_incoming', text: '新档案里的登山经历', summary: '登山', created_at: NOW, date: '2099-10-01',
+      })];
+      const file = path.join(home, 'replacement.dshpack');
+      await writeFile(file, packArchive(incoming));
+      const block = path.join(dataDirFor(home), 'diary', `2099-10.jsonl.tmp-${process.pid}`);
+      if (!succeeds) await mkdir(block, { recursive: true });
+      try {
+        if (succeeds) assert.equal((await svc.importPack(file, 'replace')).diaryCount, 1);
+        else await assert.rejects(svc.importPack(file, 'replace'), /写入失败/);
+      } finally {
+        if (!succeeds) await rm(block, { recursive: true });
+        release();
+      }
+      const snap = await svc.snapshot();
+      if (succeeds) {
+        assert.deepEqual(snap.diary.map(e => e.id), ['d_incoming']);
+        assert.equal(h.getJudgeCalls(), 1);
+        h.emit('agent/turn-stopping', { agent });
+        await svc.snapshot();
+        assert.equal(h.getJudgeCalls(), 1, '替换前未收尾的消息不能再次排队');
+      } else {
+        assert.equal(h.getJudgeCalls(), 2);
+        assert.ok(snap.diary.some(e => e.text.includes('鸭子')));
+        assert.ok(!snap.diary.some(e => e.id === 'd_incoming'));
+      }
+      speak('新的公园对话', 4);
+      await svc.snapshot();
+      const transcript = JSON.stringify(h.getLastRequest().messages);
+      if (succeeds) assert.doesNotMatch(transcript, /湖边旧话|未收尾的旧话/);
+      else assert.match(transcript, /湖边旧话/);
+    });
+  });
+}
+
+test('host: 写入隔离 替换写盘期间排队的删除不误删新档案同号日记', { timeout: 5000 }, async () => {
+  const seed = makeSeed();
+  for (const entry of seed.diary) entry.summary = '已有摘要';
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const svc = h.provided.get('feiyuMemory');
+    const incoming = structuredClone(seed);
+    incoming.diary[0].text = '替换进来的同号新正文';
+    incoming.persona = ensurePersonaStructure('替换进来的新人格');
+    incoming.manifest.generator = 'replacement-test';
+    const file = path.join(home, 'same-id.dshpack');
+    await writeFile(file, packArchive(incoming));
+    let watcher;
+    const deletion = new Promise(resolve => {
+      watcher = watch(dataDirFor(home), (_event, filename) => {
+        if (String(filename) !== 'manifest.json') return;
+        watcher.close();
+        resolve(svc.forget('d_test_01'));
+      });
+    });
+    try {
+      await svc.importPack(file, 'replace');
+      assert.equal(await deletion, false);
+    } finally { watcher.close(); }
+    const snap = await svc.snapshot();
+    assert.equal(snap.diary.find(e => e.id === 'd_test_01').text, incoming.diary[0].text);
+    const restarted = (await seededHarness(home)).provided.get('feiyuMemory');
+    assert.equal((await restarted.snapshot()).diary.find(e => e.id === 'd_test_01').text, incoming.diary[0].text);
+  }, { seed });
+});
+
+for (const conflicting of [true, false]) {
+  test(`host: 写入隔离 显式合并同号${conflicting ? '异文返回冲突提示' : '同文安静去重'}`, async () => {
+    const seed = makeSeed();
+    await withHome(async home => {
+      const svc = (await seededHarness(home)).provided.get('feiyuMemory');
+      const incoming = structuredClone(seed);
+      if (conflicting) incoming.diary[0].text = '另一个档案里碰巧同号的不同经历';
+      const file = path.join(home, 'merge-collision.dshpack');
+      await writeFile(file, packArchive(incoming));
+      const result = await svc.importPack(file, 'merge');
+      assert.equal(result.diaryCount, seed.diary.length);
+      assert.equal(result.warnings.length > 0, conflicting);
+      if (conflicting) assert.match(result.warnings.join('\n'), /d_test_01/);
+      assert.equal((await svc.snapshot()).diary[0].text, seed.diary[0].text);
+    }, { seed });
+  });
+}
 
 test('host: 月份文件写失败时导入不生效，焚毁失败也保留原档案', async () => {
   await withHome(async home => {
@@ -1338,6 +1665,8 @@ test('host: 补摘要时原文已被替换，旧任务不覆盖新摘要', async
     h.setJudgeReply('no');
     const llm = h.ctx.get('llm');
     const stream = llm.stream;
+    let finished;
+    const done = new Promise(resolve => { finished = resolve; });
     llm.stream = async function* (opts) {
       if (opts.purpose !== 'feiyu-notes-summary') return yield* stream(opts);
       const file = path.join(home, 'new.dshpack');
@@ -1345,15 +1674,97 @@ test('host: 补摘要时原文已被替换，旧任务不覆盖新摘要', async
       await writeFile(file, packArchive(seed));
       await svc.importPack(file, 'replace');
       yield { type: 'text-delta', text: '{"items":[{"id":"d_test_01","summary":"旧摘要"}]}' };
+      finished();
     };
     const agent = h.makeAgent('summary-changed');
     h.emit('session/event', { id: agent.id }, userEvent('你好', 1));
     h.emit('agent/turn-stopping', { agent });
-    assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'done'));
+    await done;
+    await new Promise(resolve => setImmediate(resolve));
     const { diary, diagnostics } = await svc.snapshot();
-    assert.equal(diagnostics.tasks.summary.lastReason, 'source_changed');
-    assert.equal(diagnostics.summary.done, 0);
+    assert.equal(diagnostics.summary, null);
     assert.equal(diary[0].summary, '新摘要');
+  }, { seed });
+});
+
+test('host: 写入隔离 替换后旧摘要不串入同号同文条目，新轮可以补摘要', async () => {
+  const seed = createEmptyArchive(NOW);
+  seed.diary = [normalizeDiaryEntry({ id: 'd_summary', text: '我和他在湖边看鸭子。', created_at: NOW })];
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const svc = h.provided.get('feiyuMemory');
+    const agent = h.makeAgent('replace-summary');
+    h.setJudgeReply('no');
+    const llm = h.ctx.get('llm');
+    const stream = llm.stream;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let started;
+    const pending = new Promise(resolve => { started = resolve; });
+    let finished;
+    const done = new Promise(resolve => { finished = resolve; });
+    let first = true;
+    llm.stream = async function* (opts) {
+      if (opts.purpose !== 'feiyu-notes-summary' || !first) return yield* stream(opts);
+      first = false;
+      started();
+      try {
+        await gate;
+        yield { type: 'text-delta', text: '{"items":[{"id":"d_summary","summary":"旧任务的摘要"}]}' };
+        yield { type: 'finish', reason: 'stop' };
+      } finally { finished(); }
+    };
+    h.emit('session/event', { id: agent.id }, userEvent('你好', 1));
+    h.emit('agent/turn-stopping', { agent });
+    await pending;
+    const file = path.join(home, 'same-summary-source.dshpack');
+    await writeFile(file, packArchive(seed));
+    try { await svc.importPack(file, 'replace'); }
+    finally { release(); }
+    await done;
+    await new Promise(resolve => setImmediate(resolve));
+    const snap = await svc.snapshot();
+    assert.ok(!snap.diary[0].summary);
+    assert.equal(snap.diagnostics.summary, null);
+    h.emit('session/event', { id: agent.id }, userEvent('又见面了', 2));
+    h.emit('agent/turn-stopping', { agent });
+    assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'done'));
+    assert.equal((await svc.snapshot()).diary[0].summary, '索引-d_summary');
+  }, { seed });
+});
+
+test('host: 写入隔离 替换后旧召回请求不向新档案写诊断', async () => {
+  const seed = makeSeed();
+  for (const entry of seed.diary) entry.summary = '已有摘要';
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const svc = h.provided.get('feiyuMemory');
+    const llm = h.ctx.get('llm');
+    const stream = llm.stream;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let started;
+    const pending = new Promise(resolve => { started = resolve; });
+    llm.stream = async function* (opts) {
+      if (opts.purpose !== 'feiyu-notes-recall') return yield* stream(opts);
+      started();
+      await gate;
+      yield { type: 'text-delta', text: '{"ids":["d_test_01"]}' };
+      yield { type: 'finish', reason: 'stop' };
+    };
+    const agent = h.makeAgent('replace-recall');
+    const recall = h.tools.get('feiyu_recall').execute({ query: '排序' }, { agent });
+    await pending;
+    const file = path.join(home, 'recall-replacement.dshpack');
+    await writeFile(file, packArchive(seed));
+    try { await svc.importPack(file, 'replace'); }
+    finally { release(); }
+    assert.equal((await recall).found, 0);
+    const snap = await svc.snapshot();
+    assert.ok(!snap.diagnostics.tasks.recall);
+    const manifest = JSON.parse(await readFile(path.join(dataDirFor(home), 'manifest.json'), 'utf8'));
+    assert.ok(!manifest.pick_stats);
+    assert.ok(!manifest.model_stats?.recall);
   }, { seed });
 });
 
@@ -1580,6 +1991,32 @@ test('panel: forget 一个不存在的 id 会老实说没删掉', async () => {
     assert.equal(JSON.parse(res.body).removed, false);
   }, { seed: makeSeed() });
 });
+
+for (const sourceId of ['d_test_01', 'd_test_02', undefined]) {
+  test(`host: 写入隔离 删除仅清理目标的称呼来源与关联（${sourceId ?? '独立称呼'}）`, async () => {
+    const seed = makeSeed();
+    if (sourceId) seed.relationship.nickname_source = entryRef(seed.diary.find(e => e.id === sourceId));
+    seed.diary[1].link = { type: 'correction', ...entryRef(seed.diary[0]) };
+    seed.diary.push(normalizeDiaryEntry({
+      id: 'd_other', text: '后来我们聊到湖边的鸭子。', created_at: NOW,
+      link: { type: 'correction', ...entryRef(seed.diary[1]) },
+    }));
+    await withHome(async home => {
+      const svc = (await seededHarness(home)).provided.get('feiyuMemory');
+      const before = await svc.snapshot();
+      assert.equal(before.diary.find(e => e.id === 'd_test_02').link?.id, 'd_test_01');
+      if (sourceId) assert.equal(before.relationship.nickname_source?.id, sourceId);
+      assert.equal(await svc.forget('d_test_01'), true);
+      const restarted = (await seededHarness(home)).provided.get('feiyuMemory');
+      const after = await restarted.snapshot();
+      assert.equal(after.relationship.nickname, sourceId === 'd_test_01' ? '' : '肥鱼');
+      if (sourceId === 'd_test_02') assert.equal(after.relationship.nickname_source.id, sourceId);
+      else assert.ok(!Object.hasOwn(after.relationship, 'nickname_source'));
+      assert.ok(!Object.hasOwn(after.diary.find(e => e.id === 'd_test_02'), 'link'));
+      assert.equal(after.diary.find(e => e.id === 'd_other').link.id, 'd_test_02');
+    }, { seed });
+  });
+}
 
 test('panel: 删除遇到真实写盘失败不报成功，连续三次才降级，成功写盘清零', async () => {
   await withHome(async (home) => {

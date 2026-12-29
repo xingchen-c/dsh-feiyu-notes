@@ -6,6 +6,7 @@
  * 这样核心逻辑可以完全脱机测试，也保证档案格式与运行环境解耦。
  */
 
+import { createHash } from 'node:crypto';
 import { zipSync, unzipSync } from './zip.mjs';
 
 /** 当前档案格式版本。改格式必须同时加迁移函数。 */
@@ -36,6 +37,7 @@ export const LEARNED_HEADING = '## 我后来想明白的';
  * @property {string} [session]
  * @property {number} created_at
  * @property {string[]} [keywords]
+ * @property {{type: 'correction'|'followup', id: string, digest: string}} [link]
  */
 
 /**
@@ -269,6 +271,7 @@ export function archiveFromFiles(entries, options = {}) {
     warnings.push(`按墓碑跳过 ${resurrected} 条已删除的日记（它们还躺在磁盘上）`);
   }
 
+  const cleaned = cleanReferences(visible, sanitizeRelationship(relationship));
   return {
     archive: {
       manifest: {
@@ -286,9 +289,9 @@ export function archiveFromFiles(entries, options = {}) {
           : [],
       },
       persona: ensurePersonaStructure(persona),
-      relationship: sanitizeRelationship(relationship),
+      relationship: cleaned.relationship,
       lexicon: { items: Array.isArray(lexicon.items) ? lexicon.items : [] },
-      diary: visible,
+      diary: cleaned.diary,
     },
     warnings,
     canWrite,
@@ -301,11 +304,14 @@ export function normalizeDiaryEntry(raw) {
   // 未知 kind 会退化成 'chat'，所以加一个新值不会让老档案读不了 ——
   // 不需要 schema 版本迁移。
   const KINDS = new Set(['failure', 'win', 'chat', 'disclosure', 'grievance', 'note']);
+  const link = normalizeSource(raw.link);
   return {
     id: String(raw.id),
     date: typeof raw.date === 'string' ? raw.date : new Date(Number(raw.created_at) || Date.now()).toISOString().slice(0, 10),
     text: String(raw.text),
     ...(typeof raw.summary === 'string' ? { summary: raw.summary.trim().slice(0, 80) } : {}),
+    ...(link && ['correction', 'followup'].includes(raw.link.type)
+      ? { link: { type: raw.link.type, ...link } } : {}),
     tags: Array.isArray(raw.tags) ? raw.tags.filter((t) => typeof t === 'string').slice(0, 8) : [],
     kind: KINDS.has(raw.kind) ? raw.kind : 'chat',
     salience: clamp01(raw.salience, 0.5),
@@ -320,6 +326,45 @@ export function normalizeDiaryEntry(raw) {
     created_at: Number(raw.created_at) || Date.now(),
     keywords: Array.isArray(raw.keywords) ? raw.keywords.filter((k) => typeof k === 'string').slice(0, 16) : [],
   };
+}
+
+/** 引用正文而非摘要；正文改变后，旧引用不能再指向这个 ID。 */
+export function entryRef(entry) {
+  return { id: entry.id, digest: createHash('sha256').update(entry.text).digest('hex') };
+}
+
+export function validSource(ref, entry) {
+  return Boolean(entry && typeof entry.text === 'string' && normalizeSource(ref)
+    && ref.id === entry.id && ref.digest === entryRef(entry).digest);
+}
+
+function normalizeSource(raw) {
+  return raw && typeof raw.id === 'string' && raw.id !== ''
+    && typeof raw.digest === 'string' && /^[a-f0-9]{64}$/.test(raw.digest)
+    ? { id: raw.id, digest: raw.digest } : undefined;
+}
+
+function cleanReferences(diary, relationship) {
+  const targets = new Map();
+  for (const entry of diary) {
+    if (!targets.has(entry.id)) targets.set(entry.id, entry);
+    else if (targets.get(entry.id)?.text !== entry.text) targets.set(entry.id, null);
+  }
+  const cleanedDiary = diary.map((entry) => {
+    if (!Object.hasOwn(entry, 'link')) return entry;
+    const target = targets.get(entry.link?.id);
+    if (['correction', 'followup'].includes(entry.link?.type)
+      && entry.id !== target?.id && validSource(entry.link, target)
+      && target.created_at <= entry.created_at) return entry;
+    const { link, ...rest } = entry;
+    return rest;
+  });
+  if (Object.hasOwn(relationship, 'nickname_source')
+    && (!relationship.nickname || !validSource(relationship.nickname_source, targets.get(relationship.nickname_source?.id)))) {
+    const { nickname_source, ...rest } = relationship;
+    return { diary: cleanedDiary, relationship: { ...rest, nickname: '' } };
+  }
+  return { diary: cleanedDiary, relationship };
 }
 
 function sanitizeRelationship(raw) {
@@ -340,9 +385,13 @@ function sanitizeRelationship(raw) {
     : [];
   // ⚠️ **这里不再解析 grievances。** 那个字段整个功能已经删除（2026-10-24）。
   // 老档案里如果有这个字段，读盘时直接被忽略 —— 下一次写盘就没了。
+  const hasSource = raw && Object.hasOwn(raw, 'nickname_source');
+  const source = normalizeSource(raw?.nickname_source);
+  const nickname = typeof raw?.nickname === 'string' ? raw.nickname : '';
   return {
     familiarity: clamp01(raw?.familiarity, 0),
-    nickname: typeof raw?.nickname === 'string' ? raw.nickname : '',
+    nickname: hasSource && !source ? '' : nickname,
+    ...(source && nickname ? { nickname_source: source } : {}),
     traits,
   };
 }
@@ -495,6 +544,7 @@ export function migrateArchive(archive) {
  * @param {object} incoming 磁盘上的档案
  * @param {object} [options]
  * @param {Set<string>|string[]} [options.baselineIds] 加载时磁盘上的 id 集合
+ * @param {string[]} [options.warnings] 显式合并时接收同号异文警告，不记录正文
  */
 export function mergeArchives(base, incoming, options = {}) {
   const baseline =
@@ -513,20 +563,35 @@ export function mergeArchives(base, incoming, options = {}) {
   const memoryIds = new Set(base.diary.map((e) => e.id));
   const diskIds = new Set(incoming.diary.map((e) => e.id));
 
+  if (baseline === null && Array.isArray(options.warnings)) {
+    const byId = new Map(base.diary.map((entry) => [entry.id, entry]));
+    const warned = new Set();
+    for (const entry of incoming.diary) {
+      const local = byId.get(entry.id);
+      if (local && local.text !== entry.text && !warned.has(entry.id)) {
+        options.warnings.push(`日记 ID ${entry.id} 同号异文，已保留本地条目`);
+        warned.add(entry.id);
+      }
+    }
+  }
+
+  const local = cleanReferences(base.diary, sanitizeRelationship(base.relationship));
+  const remote = cleanReferences(incoming.diary, sanitizeRelationship(incoming.relationship));
+
   let merged;
   if (baseline === null) {
-    merged = [...base.diary];
-    for (const e of incoming.diary) if (!memoryIds.has(e.id)) merged.push(e);
+    merged = [...local.diary];
+    for (const e of remote.diary) if (!memoryIds.has(e.id)) merged.push(e);
   } else {
     merged = [];
     // 1) 内存里的：磁盘没有它，而基线有 → 别人删了，丢掉
-    for (const e of base.diary) {
+    for (const e of local.diary) {
       if (diskIds.has(e.id)) { merged.push(e); continue; }
       if (baseline.has(e.id)) continue; // 别人删的
       merged.push(e); // 我们自己刚加的
     }
     // 2) 磁盘上的：内存没有它 → 先问墓碑，再问基线
-    for (const e of incoming.diary) {
+    for (const e of remote.diary) {
       if (memoryIds.has(e.id)) continue;
       if (tombstones.has(e.id)) continue; // 删过，永不复活
       if (baseline.has(e.id)) continue; // 我们自己删的
@@ -561,6 +626,15 @@ export function mergeArchives(base, incoming, options = {}) {
     items.push(item);
   }
 
+  // 先选整对，再校验；本地来源失效时不能回退到远端旧称呼。
+  const nicknameOwner = base.relationship.nickname ? local.relationship : remote.relationship;
+  const cleaned = cleanReferences(merged, {
+    familiarity: Math.max(base.relationship.familiarity, incoming.relationship.familiarity),
+    nickname: nicknameOwner.nickname,
+    ...(nicknameOwner.nickname_source ? { nickname_source: nicknameOwner.nickname_source } : {}),
+    traits: [...traitByKey.values()],
+  });
+
   return {
     manifest: {
       ...base.manifest,
@@ -570,12 +644,8 @@ export function mergeArchives(base, incoming, options = {}) {
       deleted_ids: [...tombstones],
     },
     persona: base.persona,
-    relationship: {
-      familiarity: Math.max(base.relationship.familiarity, incoming.relationship.familiarity),
-      nickname: base.relationship.nickname || incoming.relationship.nickname,
-      traits: [...traitByKey.values()],
-    },
+    relationship: cleaned.relationship,
     lexicon: { items },
-    diary: merged,
+    diary: cleaned.diary,
   };
 }

@@ -1,4 +1,5 @@
 # 开发环境与临时产物
+.slim/deepwork/
 .refs/
 node_modules/
 .pnpm-store/

@@ -43,7 +43,7 @@ const CLOSE_TAG = '</自我记忆>';
  * @property {string} [persona]            人格内核正文（markdown）
  * @property {object} [relationship]
  * @property {object} [lexicon]
- * @property {object[]} [recent]           「最近的事」：日记条目，不靠相似度，永远在场
+ * @property {object[]} [recent]           宿主选出的近期日记或增量
  * @property {Array<{entry: object, score: number, why: string}>} [recalled]
  * @property {boolean} [includePersona]    默认 true
  * @property {number} [budget]
@@ -59,7 +59,7 @@ const CLOSE_TAG = '</自我记忆>';
  *   所以只靠一次减法必然偶尔超一两个 token。）
  *
  * @param {RenderInput} input
- * @returns {{text: string, tokens: number, dropped: string[], trimmed: string[]}}
+ * @returns {{text: string, tokens: number, dropped: string[], trimmed: string[], shownIds: Set<string>}}
  */
 export function renderMemoryBlock(input = {}) {
   const budget = Number.isFinite(input.budget) ? input.budget : DEFAULT_BUDGET;
@@ -92,7 +92,7 @@ export function renderMemoryBlock(input = {}) {
   const rel = renderRelationship(input.relationship, now);
   if (rel) parts.push({ key: 'relationship', text: rel, weight: 90 });
 
-  // 「最近的事」—— 不需要相似度，永远在场。
+  // 「最近的事」—— 不需要相似度，普通轮只补有变化的日记。
   //
   // 这是"读起来像日记"的关键：人不需要"想起来"昨天吃了什么，你知道。
   // 最近发生的事本来就在脑子里，只有旧事才需要被提醒。
@@ -108,13 +108,13 @@ export function renderMemoryBlock(input = {}) {
   //
   // 那两次由宿主在 `pinRecent: true` 里给，**这 8 条不占 3000 的预算，整段挂外面** ——
   // 因为它一进来就是"补上下文"，不是"常年陪跑"。
-  const pinnedRecent = input.pinRecent === true ? renderRecent(input.recent, input.recalled, now) : '';
-  if (pinnedRecent === '') {
-    const recent = renderRecent(input.recent, input.recalled, now);
-    if (recent) parts.push({ key: 'recent', text: recent, weight: 80 });
-  }
+  const shownIds = new Set();
+  const rows = { recent: [], recalled: [] };
+  const recent = renderRecent(input.recent, input.recalled, now, 12, rows.recent);
+  const pinnedRecent = input.pinRecent === true ? recent : '';
+  if (!pinnedRecent && recent) parts.push({ key: 'recent', text: recent, weight: 80 });
 
-  const memories = renderRecalled(input.recalled, now, input.recalledMax);
+  const memories = renderRecalled(input.recalled, now, input.recalledMax, rows.recalled);
   // ⚠️ **召回这一栏也必须有保底。**
   //
   // 加词汇保底之后，死的是它 —— 实测（真实档案、回归查询）：
@@ -127,7 +127,9 @@ export function renderMemoryBlock(input = {}) {
   //
   // 而「突然想起来」是这个插件的招牌：**老事浮出水面**。它要是永远死着，
   // 用户从装上到现在可能一次都没见过。
-  if (memories) parts.push({ key: 'recalled', text: memories, weight: 60, min: 320 });
+  // 明确更正先于普通近期增量，避免预算只够展示旧说法。
+  const hasCorrection = input.recalled?.some(c => c?.entry?.link?.type === 'correction');
+  if (memories) parts.push({ key: 'recalled', text: memories, weight: hasCorrection ? 81 : 60, min: 320 });
 
   // ── 「我最近常说的」（词汇表）**2026-10-27 不再渲染** ──
   //
@@ -153,7 +155,7 @@ export function renderMemoryBlock(input = {}) {
   // ⚠️ 这个提前返回一定要把 `pinnedRecent` 算进来 —— 否则"只有免预算那段、别的都空"
   // 的情况下整块会静默变成空字符串（pinRecent 的测试就是被这个抓到的）。
   if (parts.length === 0 && tail === '' && pinnedRecent === '') {
-    return { text: '', tokens: 0, dropped: [], trimmed: [] };
+    return { text: '', tokens: 0, dropped: [], trimmed: [], shownIds };
   }
 
   // 按权重降序装入；权重相同的保持原顺序（人格在前）
@@ -298,8 +300,17 @@ export function renderMemoryBlock(input = {}) {
     text = build(result.kept);
   }
 
-  if (text === '') return { text: '', tokens: 0, dropped: result.dropped, trimmed: result.trimmed };
-  return { text, tokens: estimateTokens(text), dropped: result.dropped, trimmed: result.trimmed };
+  // 只有最终完整显示的行能成为下一次写作的关联候选。不能靠全文包含判断，短句可能撞词。
+  for (const [key, lines] of Object.entries(rows)) {
+    const kept = key === 'recent' && pinnedRecent || result.kept.find(p => p.key === key)?.text || '';
+    let offset = 0;
+    for (const { id, line } of lines) {
+      if (!kept.startsWith(line, offset)) break;
+      shownIds.add(id);
+      offset += line.length + 1;
+    }
+  }
+  return { text, tokens: estimateTokens(text), dropped: result.dropped, trimmed: result.trimmed, shownIds };
 }
 
 /**
@@ -395,7 +406,7 @@ export function renderRelationship(rel, now = Date.now()) {
 }
 
 /**
- * 「最近的事」—— 不靠相似度，永远在场。
+ * 「最近的事」—— 不靠相似度。
  *
  * 这是让注入区读起来像日记而不是像检索结果的关键。
  * 人不会"想起来"昨天吃了什么，你知道；只有旧事才需要被提醒。
@@ -408,7 +419,7 @@ export function renderRelationship(rel, now = Date.now()) {
  * @param {number} [now]
  * @param {number} [limit] 最多列几条（默认 12）
  */
-export function renderRecent(entries, shown, now = Date.now(), limit = 12) {
+export function renderRecent(entries, shown, now = Date.now(), limit = 12, rows) {
   if (!Array.isArray(entries) || entries.length === 0) return '';
   const skip = new Set(
     (Array.isArray(shown) ? shown : [])
@@ -437,8 +448,11 @@ export function renderRecent(entries, shown, now = Date.now(), limit = 12) {
     const day = dayLabel(e.created_at, now);
     // 正文里可能还留着写入那天写的"今天" —— 摘掉，时间只由前缀给。
     // 老档案里这种词一大把，不能指望重写用户的数据来修。
-    const body = stripTimeWords(e.text);
-    return day === '' ? `- ${body}` : `- ${day}：${body}`;
+    const label = e.link?.type === 'correction' ? '【更正】' : e.link?.type === 'followup' ? '【后续】' : '';
+    const body = label + diaryBody(e);
+    const line = day === '' ? `- ${body}` : `- ${day}：${body}`;
+    rows?.push({ id: e.id, line });
+    return line;
   });
   // 2026-10-27：**标题去了。** 条目前面本来就有「今天：」「昨天：」——
   // 那个前缀已经说明它是新近的，再来一行「最近的事：」只是多一层标签。
@@ -464,7 +478,7 @@ export function renderRecent(entries, shown, now = Date.now(), limit = 12) {
  * @param {Array<{entry: object}>} recalled
  * @param {number} [now]
  */
-export function renderRecalled(recalled, now = Date.now(), maxEntries = 2) {
+export function renderRecalled(recalled, now = Date.now(), maxEntries = 2, rows) {
   if (!Array.isArray(recalled) || recalled.length === 0) return '';
   const cap = Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : 2;
   const lines = recalled
@@ -483,8 +497,10 @@ export function renderRecalled(recalled, now = Date.now(), maxEntries = 2) {
       // `dayLabel` 给的是今天 / 昨天 / 3 天前 / 10-05 —— 同样按自然日算，
       // 但能读出间隔，也不会像软词那样让人以为是刚发生的事。
       const when = dayLabel(c.entry.created_at, now);
-      const body = stripTimeWords(c.entry.text);
-      return when === '' ? `- ${body}` : `- ${when}，${body}`;
+      const body = (c.why ? `【${c.why}】` : '') + diaryBody(c.entry);
+      const line = when === '' ? `- ${body}` : `- ${when}，${body}`;
+      rows?.push({ id: c.entry.id, line });
+      return line;
     });
   if (lines.length === 0) return '';
   // 2026-10-27：**标题和你那句「用不用你定」一起删。**
@@ -503,6 +519,12 @@ export function renderRecalled(recalled, now = Date.now(), maxEntries = 2) {
  * 但**定义只有一份** —— 这就是那位读者要的"只允许在一处生成"。
  */
 export { calendarDaysBetween, dayLabel, softWhen, stripTimeWords } from './timeline.mjs';
+
+// 临时例外不能被摘成长期要求，比如「只限今天」不能变成「只限」。
+export function diaryBody(entry) {
+  const text = entry.link?.type === 'followup' ? entry.text.replace(/今天|今日/g, '当天').replace(/今晚/g, '当晚') : entry.text;
+  return stripTimeWords(text);
+}
 
 /**
  * 「手记」—— **手写**的那一栏（`手记.md`）。

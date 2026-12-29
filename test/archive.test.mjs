@@ -16,6 +16,8 @@ import {
   ensurePersonaStructure,
   splitPersona,
   normalizeDiaryEntry,
+  entryRef,
+  validSource,
   ANCHOR_BEGIN,
   ANCHOR_END,
   LEARNED_HEADING,
@@ -199,4 +201,200 @@ test('persona: 结构化的 persona 永远带一个空的「我后来想明白�
   assert.ok(text.includes(LEARNED_HEADING), '标题必须保留');
   const { learned } = splitPersona(text);
   assert.equal(learned, '', '插件不该往里写任何东西');
+});
+
+test('archive: 引用用正文 SHA-256，摘要和其他元数据不影响匹配', () => {
+  const entry = normalizeDiaryEntry({ id: 'source', text: 'abc', created_at: NOW });
+  const ref = entryRef(entry);
+  assert.deepEqual(ref, {
+    id: 'source', digest: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+  });
+  assert.equal(validSource(ref, { ...entry, summary: '新摘要', tags: ['新标签'] }), true);
+  for (const changed of [{ ...entry, id: 'other' }, { ...entry, text: 'abc\n' }, { id: entry.id }, undefined]) {
+    assert.equal(validSource(ref, changed), false);
+  }
+  for (const invalid of [undefined, null, {}, { id: 'source' }, { ...ref, digest: 'invalid' }, { ...ref, digest: ref.digest.toUpperCase() }]) {
+    assert.equal(validSource(invalid, entry), false);
+  }
+});
+
+test('archive: normalize 保留合法 link，忽略不完整及未知类型', () => {
+  const entry = sampleArchive().diary[0];
+  for (const type of ['correction', 'followup']) {
+    const link = { type, ...entryRef(entry) };
+    const normalized = normalizeDiaryEntry({ ...entry, id: 'next', link: { ...link, extra: true } });
+    assert.deepEqual(normalized.link, link);
+  }
+  for (const link of [null, {}, { type: 'correction', id: entry.id }, { type: 'other', ...entryRef(entry) }]) {
+    assert.equal(Object.hasOwn(normalizeDiaryEntry({ ...entry, link }), 'link'), false);
+  }
+});
+
+test('archive: 可选来源经文件和封包往返保留，格式仍为 v1', () => {
+  const a = sampleArchive();
+  a.diary[1].link = { type: 'followup', ...entryRef(a.diary[0]) };
+  a.relationship.nickname = '小鱼';
+  a.relationship.nickname_source = entryRef(a.diary[1]);
+  const before = structuredClone(a);
+  const fromFiles = archiveFromFiles(archiveToFiles(a).map(f => ({ name: f.name, text: () => f.data })), { now: NOW });
+  const fromPack = unpackArchive(packArchive(a), { now: NOW });
+  for (const result of [fromFiles, fromPack]) {
+    assert.deepEqual(result.warnings, []);
+    assert.equal(result.archive.manifest.schema_version, 1);
+    assert.deepEqual(result.archive.diary[1].link, a.diary[1].link);
+    assert.equal(result.archive.relationship.nickname, '小鱼');
+    assert.deepEqual(result.archive.relationship.nickname_source, a.relationship.nickname_source);
+  }
+  assert.deepEqual(a, before);
+});
+
+test('archive: 加载清理自指、缺失、异文、未来和墓碑目标，保留原日记正文', () => {
+  for (const invalid of ['self', 'missing', 'changed', 'future', 'deleted']) {
+    const a = sampleArchive();
+    const target = a.diary[0];
+    const current = a.diary[1];
+    current.link = { type: 'correction', ...entryRef(target) };
+    if (invalid === 'self') current.link = { type: 'correction', ...entryRef(current) };
+    if (invalid === 'missing') a.diary.shift();
+    if (invalid === 'changed') target.text += '正文改变';
+    if (invalid === 'future') target.created_at = current.created_at + 1;
+    if (invalid === 'deleted') a.manifest.deleted_ids.push(target.id);
+    const { archive } = archiveFromFiles(archiveToFiles(a).map(f => ({ name: f.name, text: () => f.data })), { now: NOW });
+    const loaded = archive.diary.find(e => e.id === current.id);
+    assert.equal(Object.hasOwn(loaded, 'link'), false, invalid);
+    assert.equal(loaded.text, current.text, invalid);
+  }
+});
+
+test('archive: 加载清除无效称呼及来源，兼容旧无来源称呼', () => {
+  for (const invalid of ['missing', 'changed', 'deleted', 'malformed', 'empty']) {
+    const a = sampleArchive();
+    a.relationship.nickname = invalid === 'empty' ? '' : '小鱼';
+    a.relationship.nickname_source = entryRef(a.diary[0]);
+    if (invalid === 'missing') a.diary.shift();
+    if (invalid === 'changed') a.diary[0].text += '正文改变';
+    if (invalid === 'deleted') a.manifest.deleted_ids.push(a.diary[0].id);
+    if (invalid === 'malformed') a.relationship.nickname_source = null;
+    const { archive } = unpackArchive(packArchive(a), { now: NOW });
+    assert.equal(archive.relationship.nickname, '', invalid);
+    assert.equal(Object.hasOwn(archive.relationship, 'nickname_source'), false, invalid);
+  }
+  const legacy = sampleArchive();
+  legacy.relationship.nickname = '旧称呼';
+  const loaded = unpackArchive(packArchive(legacy), { now: NOW }).archive;
+  assert.equal(loaded.relationship.nickname, '旧称呼');
+  assert.equal(Object.hasOwn(loaded.relationship, 'nickname_source'), false);
+});
+
+test('archive: 显式合并同号异文只警告 ID，本地优先，同文无警告', () => {
+  const base = sampleArchive();
+  const incoming = structuredClone(base);
+  incoming.diary[0].text = '外来合成正文';
+  const warnings = ['已有警告'];
+  const merged = mergeArchives(base, incoming, { warnings });
+  assert.equal(merged.diary.length, 2);
+  assert.equal(merged.diary[0].text, base.diary[0].text);
+  assert.equal(warnings.length, 2);
+  assert.ok(warnings[1].includes('d1'));
+  assert.ok(warnings[1].includes('同号异文'));
+  assert.equal(warnings[1].includes(base.diary[0].text), false);
+  assert.equal(warnings[1].includes(incoming.diary[0].text), false);
+
+  const silent = [];
+  assert.equal(mergeArchives(base, base, { warnings: silent }).diary.length, 2);
+  mergeArchives(base, incoming, { baselineIds: ['d1', 'd2'], warnings: silent });
+  assert.deepEqual(silent, []);
+});
+
+test('archive: 合并称呼和来源来自同一边，本地优先且不修改输入', () => {
+  const base = sampleArchive();
+  const incoming = structuredClone(base);
+  base.relationship.nickname = '本地称呼';
+  base.relationship.nickname_source = entryRef(base.diary[0]);
+  incoming.relationship.nickname = '外来称呼';
+  incoming.relationship.nickname_source = entryRef(incoming.diary[1]);
+  const before = structuredClone([base, incoming]);
+  const merged = mergeArchives(base, incoming);
+  assert.equal(merged.relationship.nickname, '本地称呼');
+  assert.deepEqual(merged.relationship.nickname_source, base.relationship.nickname_source);
+  assert.deepEqual([base, incoming], before);
+
+  base.relationship.nickname = '';
+  delete base.relationship.nickname_source;
+  const remote = mergeArchives(base, incoming);
+  assert.equal(remote.relationship.nickname, '外来称呼');
+  assert.deepEqual(remote.relationship.nickname_source, incoming.relationship.nickname_source);
+
+  base.relationship.nickname = '旧无来源称呼';
+  const legacy = mergeArchives(base, incoming);
+  assert.equal(legacy.relationship.nickname, '旧无来源称呼');
+  assert.equal(Object.hasOwn(legacy.relationship, 'nickname_source'), false);
+});
+
+test('archive: 导入同号异文不会把外来 link 和称呼错连到本地正文', () => {
+  const base = sampleArchive();
+  const incoming = createEmptyArchive(NOW);
+  const target = normalizeDiaryEntry({ id: 'd1', text: '另一个经历', created_at: NOW });
+  incoming.diary.push(target, normalizeDiaryEntry({
+    id: 'new', text: '外来后续', created_at: NOW + 2,
+    link: { type: 'correction', ...entryRef(target) },
+  }));
+  incoming.relationship.nickname = '外来称呼';
+  incoming.relationship.nickname_source = entryRef(target);
+  const merged = mergeArchives(base, incoming);
+  assert.equal(merged.diary.length, 3);
+  assert.equal(Object.hasOwn(merged.diary.find(e => e.id === 'new'), 'link'), false);
+  assert.equal(merged.relationship.nickname, '');
+  assert.equal(Object.hasOwn(merged.relationship, 'nickname_source'), false);
+});
+
+test('archive: 三路合并删除目标后同时清理关联称呼，不回退远端旧称呼', () => {
+  for (const deletion of ['memory', 'disk', 'tombstone']) {
+    const base = sampleArchive();
+    base.diary[1].link = { type: 'followup', ...entryRef(base.diary[0]) };
+    base.relationship.nickname = '新称呼';
+    base.relationship.nickname_source = entryRef(base.diary[0]);
+    const incoming = structuredClone(base);
+    incoming.relationship.nickname = '旧称呼';
+    delete incoming.relationship.nickname_source;
+    if (deletion === 'memory') base.diary.shift();
+    if (deletion === 'disk') incoming.diary.shift();
+    if (deletion === 'tombstone') {
+      base.diary.shift();
+      base.manifest.deleted_ids.push('d1');
+    }
+    const baselineIds = deletion === 'tombstone' ? ['d2'] : ['d1', 'd2'];
+    const merged = mergeArchives(base, incoming, { baselineIds });
+    assert.deepEqual(merged.diary.map(e => e.id), ['d2'], deletion);
+    assert.equal(Object.hasOwn(merged.diary[0], 'link'), false, deletion);
+    assert.equal(merged.relationship.nickname, '', deletion);
+    assert.equal(Object.hasOwn(merged.relationship, 'nickname_source'), false, deletion);
+  }
+});
+
+test('archive: 合并不把原档案中的悬空关联重新接到导入目标', () => {
+  const base = sampleArchive();
+  const incoming = createEmptyArchive(NOW);
+  const target = base.diary.shift();
+  base.diary[0].link = { type: 'followup', ...entryRef(target) };
+  base.relationship.nickname = '悬空称呼';
+  base.relationship.nickname_source = entryRef(target);
+  incoming.diary.push(target);
+  const merged = mergeArchives(base, incoming);
+  assert.equal(merged.diary.length, 2);
+  assert.equal(Object.hasOwn(merged.diary.find(e => e.id === 'd2'), 'link'), false);
+  assert.equal(merged.relationship.nickname, '');
+});
+
+test('archive: 合并保留合法关联，删除指向未来或已变正文的关联', () => {
+  for (const variant of ['valid', 'future', 'changed']) {
+    const base = sampleArchive();
+    base.diary[1].link = { type: 'correction', ...entryRef(base.diary[0]) };
+    if (variant === 'future') base.diary[0].created_at = NOW + 2000;
+    if (variant === 'changed') base.diary[0].text += '补充正文';
+    const merged = mergeArchives(base, createEmptyArchive(NOW));
+    const current = merged.diary.find(e => e.id === 'd2');
+    assert.equal(Object.hasOwn(current, 'link'), variant === 'valid', variant);
+    if (variant === 'valid') assert.deepEqual(current.link, base.diary[1].link);
+  }
 });

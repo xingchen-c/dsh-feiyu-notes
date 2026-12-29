@@ -1,11 +1,45 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildIndex, searchScores, topHitScores, selectRecallPool } from '../src/core/recall.mjs';
+import { buildIndex, searchScores, topHitScores, selectRecallPool, recallWithLinks } from '../src/core/recall.mjs';
+import { entryRef } from '../src/core/archive.mjs';
+import { renderMemoryBlock } from '../src/core/persona.mjs';
 
 const QUERY = '北极光 冰岛 旅行 蓝色围巾';
 const MEMORY = '那次冰岛旅行，我们一起看北极光，他裹着蓝色围巾。';
 const DAY = 86400000;
+
+test('关联召回: 多次改期跨过低分中间项，条数紧张时区分现状和历史，去掉重复命中', () => {
+  const a = { id: 'a', text: '面试定在周三。', created_at: 1 };
+  const b = { id: 'b', text: '改到周五了。', created_at: 2, link: { type: 'correction', ...entryRef(a) } };
+  const c = { id: 'c', text: '对方又把时间推到了下周一。', created_at: 3, link: { type: 'correction', ...entryRef(b) } };
+  const d = { id: 'd', text: '拿到录用通知。', created_at: 4, link: { type: 'followup', ...entryRef(c) } };
+  const hits = [a, b].map(entry => ({ entry, sim: 1 }));
+  const recall = (query, limit, pool = [d, b, c, a]) => recallWithLinks(pool, hits, query, limit).map(x => x.entry.id);
+  assert.deepEqual(recall('面试现在定在什么时候', 1), ['c']);
+  assert.deepEqual(recall('面试最开始怎么说', 1), ['a']);
+  assert.deepEqual(recall('面试', 10).sort(), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(recall('面试', 3, [a]), ['a'], '不得越过时间窗');
+  const fromEnd = recallWithLinks([a, b, c, d], [{ entry: d }], '最早定的日子', 1);
+  assert.equal(fromEnd[0].entry, a);
+  assert.deepEqual(recallWithLinks([a, b, c, d], hits, '面试', 2, new Set(['c'])).map(x => x.entry.id), ['a', 'd']);
+  const changed = { ...b, text: '另一本日记里的同号记录。' };
+  assert.deepEqual(recallWithLinks([changed, c], [{ entry: changed }], '面试', 3).map(x => x.entry.id), ['b']);
+});
+
+test('关联召回: 有限预算先给更正，被裁掉的日记不算可见，临时要求保留时间限定', () => {
+  const a = { id: 'a', text: '直接给建议。'.repeat(180), created_at: 1 };
+  const b = { id: 'b', text: '先听他说完。', created_at: 2, link: { type: 'correction', ...entryRef(a) } };
+  const c = { id: 'c', text: '只限今天，直接给一个建议。', created_at: 3, link: { type: 'followup', ...entryRef(b) } };
+  const recalled = recallWithLinks([a, b, c], [{ entry: a }], '给建议', 3);
+  const small = renderMemoryBlock({ recalled, recalledMax: 3, budget: 220 });
+  assert.match(small.text, /【更正】先听他说完/);
+  assert.ok(small.tokens <= 220);
+  assert.deepEqual([...small.shownIds], ['b']);
+  const full = renderMemoryBlock({ recalled, recalledMax: 3, budget: 6000 });
+  assert.match(full.text, /【后续】只限当天/);
+  assert.equal(full.shownIds.size, 3);
+});
 
 function makeEntries(count) {
   return Array.from({ length: count }, (_, i) => ({

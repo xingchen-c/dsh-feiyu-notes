@@ -18,7 +18,7 @@ import path from 'node:path';
 import os from 'node:os';
 
 import { archiveFromFiles, DIARY_DIR } from '../src/core/archive.mjs';
-import { buildIndex, parseTimeHint, topHitScores } from '../src/core/recall.mjs';
+import { buildIndex, parseTimeHint, topHitScores, recallWithLinks } from '../src/core/recall.mjs';
 import { renderMemoryBlock } from '../src/core/persona.mjs';
 import { resolveConfig } from '../src/core/config.mjs';
 import { selectHandNotes, HANDNOTE_FILE } from '../src/core/handnote.mjs';
@@ -76,21 +76,17 @@ const recentCount = config.recentEntries;
 const recent = recentCount > 0 ? events.slice(-recentCount) : [];
 const recentIds = new Set(recent.map((e) => e.id));
 const hint = parseTimeHint(query);
-const recallPool = events.filter((e) => e.text?.trim() && !recentIds.has(e.id) &&
+const recallPool = events.filter((e) => e.text?.trim() &&
   (!hint || (e.created_at >= hint.from && e.created_at <= hint.to)));
 
 const chosen = [];
 if (recallLimit > 0 && query !== '') {
-  const poolById = new Map(recallPool.map((e) => [e.id, e]));
+  const poolById = new Map(recallPool.filter(e => !recentIds.has(e.id)).map((e) => [e.id, e]));
   const hits = topHitScores(index, query, {
     allowedIds: new Set(poolById.keys()), limit: recallLimit, ratio: config.recallScoreRatio,
   });
-  for (const [id, sim] of hits) {
-    const entry = poolById.get(id);
-    if (entry === undefined) continue;
-    chosen.push({ entry, score: sim, sim, why: sim.toFixed(2) });
-    if (chosen.length >= recallLimit) break;
-  }
+  const ranked = Array.from(hits, ([id, sim]) => ({ entry: poolById.get(id), sim }));
+  chosen.push(...recallWithLinks(recallPool, ranked, query, recallLimit, recentIds));
 }
 
 // 手记 —— 也读进来，否则预览出来的东西跟线上注入不是一回事
@@ -106,7 +102,7 @@ const rendered = renderMemoryBlock({
   recalled: chosen,
   recalledMax: recallLimit,
   handNotes,
-  handNoteHint: '手上的记忆里真没有，才用 feiyu_recall 去翻。那是最后一招。',
+  handNoteHint: '日记只说明当时的事，以后来的明确更正和眼前的话为准。手上的记忆里真没有，才用 feiyu_recall 去翻。那是最后一招。',
   includePersona: config.includePersona,
   budget: config.budgetTokens,
   now: Date.now(),
@@ -117,7 +113,7 @@ line('');
 line(`档案：${dir}`);
 line(`日记 ${events.length} 条 · 手记 ${handNotes.length} 条`);
 line(`模拟查询：${query === '' ? '（空 —— 等于"没有相关旧事"）' : query}`);
-line(`召回命中：${chosen.length} 条${chosen.length > 0 ? `（${chosen.map((c) => c.why).join('、')}）` : ''}`);
+line(`召回命中：${chosen.length} 条${chosen.length > 0 ? `（${chosen.map((c) => c.why || c.sim.toFixed(2)).join('、')}）` : ''}`);
 line(`预算：${config.budgetTokens} token · 实际：${rendered.tokens} token`);
 if (rendered.dropped.length > 0) line(`因预算裁掉：${rendered.dropped.join('、')}`);
 if (rendered.trimmed.length > 0) line(`被截断：${rendered.trimmed.join('、')}`);

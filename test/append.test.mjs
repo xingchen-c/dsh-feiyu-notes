@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createEmptyArchive, normalizeDiaryEntry } from '../src/core/archive.mjs';
+import { createEmptyArchive, normalizeDiaryEntry, entryRef } from '../src/core/archive.mjs';
 import { applyConsolidation, DEFAULT_CONSOLIDATION, buildConsolidationInput, similarity } from '../src/core/consolidate.mjs';
 
 const NOW = Date.parse('2026-10-22T22:00:00+08:00');
@@ -62,7 +62,7 @@ test('append: 拼到已有那条后面，不新建条目', () => {
 test('append: 重复句不动正文或摘要，整段重述只追加新的一句', () => {
   const a = withOneEntry({ text: '他拿勺子敲了敲碗。\n我跟着敲了两下。', summary: '敲碗' });
   const entry = a.diary[0];
-  const append = text => applyConsolidation(a, { diary: { append: text } }, { extendId: entry.id });
+  const append = text => applyConsolidation(a, { diary: { append: text } }, { now: NOW, extendId: entry.id });
   for (const repeated of [entry.text, '我跟着敲了两下。']) {
     const result = append(repeated);
     assert.equal(result.accepted, false);
@@ -99,7 +99,7 @@ test('append: salience 取高的那个（同一件事越聊越重）', () => {
   assert.equal(r.archive.diary[0].salience, 0.7, '不能被后一次的低分拉下来');
 });
 
-test('append: 超过 appendMaxChars 就不拼，也不新建', () => {
+test('append: 超过 appendMaxChars 保留旧文，新增部分另记 followup', () => {
   const a = withOneEntry();
   const huge = '字'.repeat(DEFAULT_CONSOLIDATION.appendMaxChars);
 
@@ -110,8 +110,12 @@ test('append: 超过 appendMaxChars 就不拼，也不新建', () => {
     {},
   );
 
-  assert.equal(r.accepted, false, '拼不下就别动');
-  assert.equal(r.archive.diary.length, 1);
+  assert.equal(r.accepted, true, '拼不下的有效增量另记');
+  assert.equal(r.appended, false);
+  assert.equal(r.archive.diary.length, 2);
+  assert.deepEqual(r.archive.diary[0], a.diary[0]);
+  assert.equal(r.archive.diary[1].text, huge);
+  assert.deepEqual(r.archive.diary[1].link, { type: 'followup', ...entryRef(a.diary[0]) });
   assert.equal(r.archive.diary[0].text.length < 200, true, '原来那条不能被撑大');
 });
 
@@ -226,13 +230,24 @@ test('兜底: 模型给了完整的新版本（更长）→ 替换原来那条�
   assert.equal(r.archive.diary[0].updated_at, NOW);
 });
 
-test('兜底: 更长的近似改写不能覆盖旧事实，超限的全文不能截断落盘', () => {
+test('兜底: 更长的近似改写不能覆盖旧事实', () => {
   const a = withOneEntry({ text: SHORT, summary: '旧盒子' });
-  for (const text of [SHORT.replace('票据', '信件') + '我也没再追问。', SHORT + '后来。'.repeat(120)]) {
-    const r = applyConsolidation(a, { diary: { text } }, { extendId: a.diary[0].id });
+  for (const text of [SHORT.replace('票据', '信件') + '我也没再追问。']) {
+    const r = applyConsolidation(a, { diary: { text } }, { now: NOW, extendId: a.diary[0].id });
     assert.equal(r.accepted, false);
     assert.deepEqual(r.archive.diary, a.diary);
   }
+});
+
+test('兜底: 超限全文只将新增部分另记，不截断也不覆盖旧文', () => {
+  const a = withOneEntry({ text: SHORT, summary: '旧盒子' });
+  const extra = '后来。'.repeat(120);
+  const r = applyConsolidation(a, { diary: { text: SHORT + extra } }, { now: NOW, extendId: a.diary[0].id });
+  assert.equal(r.accepted, true);
+  assert.equal(r.appended, false);
+  assert.deepEqual(r.archive.diary[0], a.diary[0]);
+  assert.equal(r.archive.diary[1].text, extra);
+  assert.deepEqual(r.archive.diary[1].link, { type: 'followup', ...entryRef(a.diary[0]) });
 });
 
 test('兜底: 一字不差（不更长）→ 丢弃，不重复写一条', () => {

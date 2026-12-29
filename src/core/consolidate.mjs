@@ -11,9 +11,7 @@
  */
 
 import { scrub } from './privacy.mjs';
-// 这里原本还 import 了 archive.mjs 的 ensurePersonaStructure / ANCHOR_END /
-// LEARNED_HEADING —— 它们只被 appendPersonaLearnings 用。那个函数删了，
-// 这三个名字跟着一起没了（留着就是死引用）。
+import { entryRef, validSource } from './archive.mjs';
 
 /**
  * 两条文本有多像（字符二元组的 Jaccard）。
@@ -44,7 +42,7 @@ export const CONSOLIDATION_SYSTEM = `你是刚才和他说话的那个我。现�
 
 **你想记什么？** 想记就写，不想记就 skip。
 
-只写这轮新发生的一个片段。前文帮你听懂他在接什么，旧日记只用来辨认重复。
+只写这轮新发生的一个片段。前文帮你听懂他在接什么，旧日记用来辨认重复和明确的后续。
 如果只剩办事步骤、翻查记录的过程，或者没有新的一笔，就回 {"skip":true}。
 
 「他」是用户，「我」是助手。谁说了哪句话、谁怎么称呼谁，照原话写。
@@ -67,7 +65,8 @@ export const CONSOLIDATION_SYSTEM = `你是刚才和他说话的那个我。现�
     "text": string,
     "kind": "failure" | "win" | "chat" | "disclosure" | "grievance",
     "salience": number,
-    "resolved": boolean | null
+    "resolved": boolean | null,
+    "link": { "type": "correction" | "followup", "target": 1 } | null
   },
   "relationship": {
     "nickname": string | null,
@@ -77,8 +76,14 @@ export const CONSOLIDATION_SYSTEM = `你是刚才和他说话的那个我。现�
 
 familiarityDelta 范围 -0.05 ~ 0.05。resolved 只对 kind=failure 有意义，其余给 null。
 
-nickname 只填**用户本轮当面叫我的新称呼**。他的名字、第三方、作品和产品名都不算。
+nickname 只填**用户本轮明确永久起名或改名给我的新称呼**。普通招呼、临时叫法不更新长期称呼。
+他的名字、第三方、作品和产品名都不算。
 拿不准就填 null，别猜。没有新的叫法就保持 null，**不要每轮重复填同一个**。
+
+只有本轮明确改口或接着旧事有了真实后续，才输出 diary.link。
+target 是输入中 [1]、[2] 等本轮短编号对应的数字，不是日记 id 或指纹。
+correction 表示明确推翻旧说法，必须独立写 diary.text；followup 表示明确后续。
+临时例外只记当时的情形，不能当作永久纠正；不明确有关联就省略 link。
 
 比如我问旧收音机修好要不要卖，他说「不卖，开机那声响还跟小时候一样」。
 可以只写：我问修好了卖不卖。他要留着那台旧收音机，说开机那声响还跟小时候一样。
@@ -275,17 +280,17 @@ export function buildConsolidationInput(input = {}) {
     chunks.push(
       [
         '【这条已经记过了，可能是同一件事的延续】',
-        `「${input.extend.text.trim()}」`,
+        `[1] ${input.extend.text.trim()}`,
         '',
         '如果这一轮是上面那件事的后续或补充：**不要重写全文**，只把"多出来的那部分"' +
-          '写进 "diary.append"（一两句就够）。',
+          '写进 "diary.append"（一两句就够）。明确改口则独立写 "diary.text"，并给 diary.link={"type":"correction","target":1}。',
         '没有新内容就 skip。只是在同一次聊天里，或又聊到同一个人，不算同一件事。换了话题就另写 "diary.text"，append 留空。',
       ].join('\n'),
     );
   }
 
   if (typeof input.recentDiary === 'string' && input.recentDiary.trim() !== '') {
-    chunks.push(`【本会话记过的，仅供去重】\n${input.recentDiary.trim()}`);
+    chunks.push(`【本轮可参考的旧事，短编号仅在本轮有效】\n${input.recentDiary.trim()}`);
   }
 
   chunks.push(`【这次的对话】\n${String(input.transcript ?? '').trim()}`);
@@ -384,14 +389,23 @@ function clamp(v, lo, hi, fallback) {
 
 /** 墓碑里的 id 也不能复用，否则新日记重载时会被当作已删除。 */
 export function makeDiaryId(now, existing, deletedIds = []) {
-  const d = new Date(now);
-  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  const ymd = localDiaryDate(now).replaceAll('-', '');
   const base = `d_${ymd}_`;
   const used = new Set([...(existing ?? []).map((e) => e.id), ...deletedIds]);
   for (let n = 1; ; n++) {
     const id = `${base}${String(n).padStart(2, '0')}`;
     if (!used.has(id)) return id;
   }
+}
+
+/**
+ * 新日记的日期与编号共用本地自然日，不改写历史日期。
+ * @param {number} now 写入时刻
+ * @returns {string} YYYY-MM-DD
+ */
+function localDiaryDate(now) {
+  const d = new Date(now);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 /**
@@ -423,17 +437,16 @@ export function makeDiaryId(now, existing, deletedIds = []) {
  */
 function scrubParsed(parsed, options, nickname, said) {
   if (parsed === null || typeof parsed !== 'object') return parsed;
+  // 当面招呼只保护本轮清洗；scrub 仍会按称呼方向遮住同名的第三方。
+  const greeting = said.trim().match(/^([\u4e00-\u9fa5]{2,4})[，,！!～~]/)?.[1];
   const opts = {
     thirdParty: options.thirdPartyRedaction !== false,
     amountThreshold: options.amountThreshold,
-    nickname,
+    nickname: greeting ?? nickname,
   };
-  // 这回当面喊过，不等于以后改名。只有日记也明确写了“叫我”才用这次称呼。
-  const greeting = said.trim().match(/^([\u4e00-\u9fa5]{2,4})[，,！!～~]/)?.[1];
   const wash = (v) => {
     if (typeof v !== 'string') return v;
-    const addressed = greeting && (v.includes(`管我叫${greeting}`) || v.includes(`叫我${greeting}`));
-    return scrub(v, addressed ? { ...opts, nickname: greeting } : opts).text;
+    return scrub(v, opts).text;
   };
 
   const out = { ...parsed };
@@ -474,20 +487,72 @@ function confirmedNickname(candidate, said) {
   if (typeof candidate !== 'string') return;
   const name = candidate.trim();
   if (!name || name.length > 24 || /[\[\]\r\n]|肥鱼日记|^feiyu[-_](notes?|memory)$/i.test(name) || scrub(name).text !== name) return;
-  // 只认本轮真人直接招呼或起名，不拿助手复述、用户签名、旧日记当证据。
   if (/^(?:什么|啥|怎么|谁)/.test(name)) return;
-  const direct = said.replace(/「[^」]*」|“[^”]*”|"[^"]*"/g, '');
-  const parts = direct.trim().split(/[\s，,。！？!?、：:～~]+/);
-  if (parts[0] === name) return name;
-  for (const part of parts) {
-    const match = part.match(/^(?:我)?(?:以后)?(?:就|还)?叫你(.+)$/);
-    if (match?.[1] === name || (!name.startsWith('我') && part === `你叫${name}`)) return name;
+  // 保留被引号包住的昵称，但不把整段转述当作真人起名。
+  const direct = said.replace(/「([^」]*)」|“([^”]*)”|"([^"]*)"/g, (_all, a, b, c) => {
+    const quoted = a ?? b ?? c;
+    return quoted === name ? name : '';
+  });
+  for (const part of direct.trim().split(/[\n，,。！!；;]+/)) {
+    if (/[？?]|(?:今天|这次|暂时|临时|先这么|先叫|开玩笑)/.test(part)) continue;
+    const match = part.trim().match(/^(?:(?:我)?(?:以后|从今以后|今后)(?:就|还)?叫你|(?:以后|从今以后|今后)?你(?:以后|今后)?(?:就)?叫|(?:我)?(?:决定|正式)(?:以后)?叫你|(?:我)?给你(?:起名|取名)(?:叫|为)?|(?:我)?把你改名(?:叫|为))(.+?)(?:吧|啦)?$/);
+    if (match?.[1] === name && !(name.startsWith('我') && /^(?:以后|从今以后|今后)?你/.test(part.trim()))) return name;
   }
+}
+
+/**
+ * 仅解析宿主复核过的本轮短编号，模型给出的 id、digest 一律不用。
+ * @param {object} archive 当前档案
+ * @param {object} link 模型给出的关联
+ * @param {Array<object|null>} references 按短编号排列的复核目标
+ * @returns {object|undefined} 当前仍匹配的目标
+ */
+function referencedEntry(archive, link, references) {
+  if (!['correction', 'followup'].includes(link?.type) || !Number.isInteger(link.target) || link.target < 1) return;
+  const target = references?.[link.target - 1];
+  if (!target) return;
+  const current = archive.diary.find((e) => e.id === target.id);
+  if (current && current.text === target.text) return current;
+}
+
+/**
+ * 旧模型不输出 link 时，只兜住可明确比对的否定翻转和时间改动。
+ * @param {string} previous 旧正文
+ * @param {string} text 新正文或追加句
+ * @param {string} said 本轮真人原话
+ * @returns {'correction'|'followup'|undefined} 有证据的变化类型
+ */
+function changedStatement(previous, text, said) {
+  const explicit = /(?:改口|纠正|更正|改期|改到|改成|不是.{1,30}而是|不再|以后.{0,12}(?:别|不要|不用))/.test(said || text);
+  const clean = (s) => s.replace(/[\s，,。！!？?；;「」“”]/g, '');
+  const old = clean(previous);
+  const fresh = clean(text);
+  if (old === fresh) return;
+  const positive = (s) => s.replace(/(?:不再|不|没|未)/g, '');
+  const negated = positive(old) === positive(fresh) && old !== fresh;
+  if (previous.includes(text) && !negated) return;
+  const time = /(?:周|星期|礼拜)[一二三四五六日天]|\d{1,2}(?:月|日|号|点)|[一二三四五六七八九十]{1,3}点/g;
+  const oldTimes = old.match(time);
+  const newTimes = fresh.match(time);
+  const rescheduled = oldTimes && newTimes && oldTimes.join() !== newTimes.join()
+    && old.replace(time, '#') === fresh.replace(time, '#');
+  if (negated || rescheduled || explicit) return temporaryException(said || text) ? 'followup' : 'correction';
+}
+
+/**
+ * 区分仅当次适用的例外与事件发生的时间，不能仅凭“今天”撤销纠正。
+ * @param {string} text 本轮真人原话，缺失时使用新增正文
+ * @returns {boolean} 是否明确限定为临时适用
+ */
+function temporaryException(text) {
+  return /(?:暂时|临时|仅限这(?:次|回)|仅这(?:次|回)|只(?:有)?这(?:次|回)|就这一次|这次例外|先别|先不要)/.test(text)
+    || /(?:今天|今晚|这次|这回)(?:我|你)?(?:就|先|只|请|还是)?(?:别|不要|不想|不喜欢|不用|不需要|先听|先给|先让)/.test(text);
 }
 
 export function applyConsolidation(archive, rawParsed, context = {}, options = {}) {
   // 先洗再落 —— 模型会照抄输入，输入干净不等于输出干净
-  const nickname = confirmedNickname(rawParsed?.relationship?.nickname, context.said ?? '') ?? archive.relationship.nickname;
+  const renamed = confirmedNickname(rawParsed?.relationship?.nickname, context.said ?? '');
+  const nickname = renamed ?? archive.relationship.nickname;
   const parsed = scrubParsed(rawParsed, options, nickname, context.said ?? '');
   const opts = { ...DEFAULT_CONSOLIDATION, ...options };
   const now = Number.isFinite(context.now) ? context.now : Date.now();
@@ -513,58 +578,74 @@ export function applyConsolidation(archive, rawParsed, context = {}, options = {
   const rawDiary = parsed?.diary;
   let accepted = false;
   let appended = false;
-  // "太像但不更长" —— 意图是丢弃，得让它真的别走到新建那条路
   let skipNew = false;
-
-  // —— 续写：把补充内容拼到已有那条后面，不新建条目 ——
-  //
-  // 为什么不新建：固化每次看最后 12 条消息，越往后素材越全。同一段对话
-  // 被续着写三次，就是"同一件事的三张快照"（138 / 232 / 309 字），
-  // 读起来像拍了三张照片，而且占掉三个窗口位。
+  let written;
   const appendText = typeof rawDiary?.append === 'string' ? rawDiary.append.trim() : '';
   const fresh = typeof rawDiary?.text === 'string' ? rawDiary.text.trim() : '';
-  // extendId 从 context 来（"续哪条"是调用方知道的），也收 options 里给的（方便直接测）
   const extendId = typeof context?.extendId === 'string' ? context.extendId : opts.extendId;
+  const extend = next.diary.find((e) => e.id === extendId);
+  const linked = referencedEntry(archive, rawDiary?.link, context.references);
+  let link = linked ? { type: rawDiary.link.type, ...entryRef(linked) } : undefined;
+  let newText = fresh;
   const appendMax = Number.isFinite(opts.appendMaxChars)
     ? opts.appendMaxChars
     : DEFAULT_CONSOLIDATION.appendMaxChars;
-  if (typeof extendId === 'string' && (appendText || fresh)) {
-    const i = next.diary.findIndex((e) => e.id === extendId);
-    // 只有旧文逐字未动，才能从模型交回的全文中认出新增的一截。
-    const previous = next.diary[i]?.text;
-    if (!previous) {
-      if (appendText) notes.push('要续写的那条找不到了，丢弃');
-    } else if (appendText || fresh.startsWith(previous)) {
+  const target = rawDiary?.link != null ? linked : extend;
+  if (target && (appendText || fresh)) {
+    const previous = target.text;
+    const candidate = appendText || fresh;
+    const extra = candidate.startsWith(previous) ? candidate.slice(previous.length).trim() : candidate;
+    const similar = similarity(previous, candidate) >= opts.appendSimilarity;
+    const changed = (appendText || similar || candidate.startsWith(previous))
+      ? changedStatement(previous, extra, context.said ?? '') : undefined;
+    // 临时例外不得被模型提升为永久纠正。
+    if (link?.type === 'correction' && temporaryException(context.said || extra)) {
+      link = { ...link, type: 'followup' };
+    }
+    if (!link && changed) link = { type: changed, ...entryRef(target) };
+    if (!extra || candidate === previous || (!changed && (previous.includes(candidate) || previous.includes(extra)))) {
       skipNew = true;
-      const candidate = appendText || fresh;
-      const extra = candidate.startsWith(previous) ? candidate.slice(previous.length).trim() : candidate;
-      const merged = appendText ? `${previous}\n${extra}` : fresh;
-      if (!extra || previous.includes(extra)) {
-        notes.push('没有新增内容，不重复续写');
-      } else if (merged.length > appendMax) {
-        notes.push(`续写后超过 ${appendMax} 字，丢弃`);
+      notes.push('没有新增内容，不重复续写');
+    } else if (link?.type === 'correction') {
+      newText = extra;
+    } else if (!appendText && similar && !candidate.startsWith(previous) && !changed) {
+      skipNew = true;
+      notes.push('和上一条太像，不改写旧文');
+    } else if (appendText || candidate.startsWith(previous) || linked || changed) {
+      const merged = appendText ? `${previous}\n${extra}` : candidate;
+      const referenced = next.diary.some((e) => e.id !== target.id && e.link?.id === target.id);
+      const sameDay = localDiaryDate(target.created_at) === localDiaryDate(now);
+      if (!sameDay || merged.length > appendMax || referenced || linked || changed) {
+        newText = extra;
+        link ??= { type: 'followup', ...entryRef(target) };
+        notes.push('保留旧条目，新增内容另记');
       } else {
-        const sal = clamp(rawDiary.salience, 0, 1, 0.5);
-        next.diary[i] = {
-          ...next.diary[i],
+        written = {
+          ...target,
           text: merged,
           summary: '',
-          salience: Math.max(next.diary[i].salience ?? 0, sal),
+          salience: Math.max(target.salience ?? 0, clamp(rawDiary.salience, 0, 1, 0.5)),
           updated_at: now,
         };
+        next.diary[next.diary.indexOf(target)] = written;
+        if (validSource(next.relationship.nickname_source, target)) {
+          next.relationship.nickname_source = entryRef(written);
+        }
         notes.push('续写到已有那条');
         accepted = true;
         appended = true;
+        skipNew = true;
       }
-    } else if (similarity(previous, fresh) >= opts.appendSimilarity) {
-      notes.push('和上一条太像，不改写旧文');
-      skipNew = true;
     }
+  } else if (appendText && !fresh) {
+    notes.push('要续写的那条找不到了，丢弃');
   }
 
-  if (!skipNew && fresh) {
-    const salience = clamp(rawDiary.salience, 0, 1, 0.5);
-    const tags = Array.isArray(rawDiary.tags)
+  // 只有关系 patch 时也记录明确起名，删除来源后才能撤销长期称呼。
+  if (!newText && !appendText && renamed) newText = `他明确给我起名，以后叫我${renamed}。`;
+  if (!skipNew && newText) {
+    const salience = clamp(rawDiary?.salience, 0, 1, 0.5);
+    const tags = Array.isArray(rawDiary?.tags)
       ? rawDiary.tags.filter((t) => typeof t === 'string' && t.trim() !== '').slice(0, 8)
       : [];
 
@@ -576,16 +657,17 @@ export function applyConsolidation(archive, rawParsed, context = {}, options = {
     } else if (tags.length === 0 && opts.requireTags) {
       notes.push('没有标签，按配置丢弃');
     } else {
-      const text = fresh;
-      const kind = VALID_KINDS.has(rawDiary.kind) ? rawDiary.kind : 'chat';
-      next.diary.push({
+      const text = newText;
+      const kind = VALID_KINDS.has(rawDiary?.kind) ? rawDiary.kind : 'chat';
+      written = {
         id: makeDiaryId(now, next.diary, next.manifest.deleted_ids),
-        date: new Date(now).toISOString().slice(0, 10),
+        date: localDiaryDate(now),
         text,
+        ...(link ? { link } : {}),
         // summary 由**另一次请求**写（见 SUMMARY_SYSTEM），这里只占位。
         // 为什么不在这里一起写：正文要"具体、不堆词"，summary 要"密、别名全"，
         // 两个目标相反，同一个请求里会互相污染。
-        summary: typeof rawDiary.summary === 'string' ? rawDiary.summary.trim().slice(0, 80) : '',
+        summary: !appendText && newText === fresh && typeof rawDiary?.summary === 'string' ? rawDiary.summary.trim().slice(0, 80) : '',
         // tags（给这条日记贴分类）**2026-10-27 停止产出** ——
         // 「这事属于哪一类」是判断，不是记录。字段留着（老数据还在），只写空数组。
         tags: [],
@@ -596,7 +678,8 @@ export function applyConsolidation(archive, rawParsed, context = {}, options = {
         // 轮次：下一轮靠它判断"这是不是同一件事还没写完"
         ...(Number.isFinite(context.sessionTurn) ? { turn: context.sessionTurn } : {}),
         created_at: now,
-      });
+      };
+      next.diary.push(written);
       accepted = true;
       next.manifest.session_count = next.manifest.session_count ?? 0;
       // 200 字是**提示词里的要求**，这里不截断 —— 截断会把话切成断头句。
@@ -605,14 +688,15 @@ export function applyConsolidation(archive, rawParsed, context = {}, options = {
         notes.push(`超过 200 字（${text.length} 字），没截，留给下一轮看`);
       }
     }
-  } else if (rawDiary !== undefined && rawDiary !== null) {
+  } else if (!skipNew && !appendText && rawDiary !== undefined && rawDiary !== null) {
     notes.push('日记字段不完整，丢弃');
   }
 
   // —— 关系：昵称 ——
   const rel = parsed?.relationship;
-  if (rel && typeof rel.nickname === 'string' && rel.nickname.trim() !== '') {
-    next.relationship.nickname = rel.nickname.trim().slice(0, 24);
+  if (renamed && written) {
+    next.relationship.nickname = renamed;
+    next.relationship.nickname_source = entryRef(written);
   }
 
   // —— 关系：熟悉度 ——

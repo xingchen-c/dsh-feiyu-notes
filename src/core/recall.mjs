@@ -14,6 +14,7 @@
  */
 
 import { tokenize } from './keywords.mjs';
+import { validSource } from './archive.mjs';
 
 /** IDF 平滑，避免 df=0 时除零 */
 const IDF_SMOOTH = 1;
@@ -241,6 +242,57 @@ export function topHitScores(index, query, options = {}) {
     if (out.size >= limit) break;
   }
   return out;
+}
+
+// 先检索再展开：关联不受相似度门槛影响，但不越过本次时间窗、可见范围和条数限制。
+export function recallWithLinks(entries, hits, query, limit, shown = new Set()) {
+  if (!hits.length || limit <= 0) return [];
+  const byId = new Map(entries.map(e => [e.id, e]));
+  const children = new Map();
+  const parents = new Map();
+  for (const e of entries) {
+    if (!e.link) continue;
+    const parent = byId.get(e.link.id);
+    if (!parent || !validSource(e.link, parent)) continue;
+    if (!children.has(parent.id)) children.set(parent.id, []);
+    children.get(parent.id).push(e);
+    parents.set(e.id, parent);
+  }
+
+  const earliest = /最早|最初|起初|一开始|最开始|原先/.test(query);
+  const historical = earliest || /当时|那时|那会儿|原来怎么/.test(query);
+  const visited = new Set();
+  const picked = [];
+  for (const hit of hits) {
+    const seed = byId.get(hit.entry.id);
+    if (!seed || visited.has(seed.id)) continue;
+    const group = [];
+    const queue = [seed];
+    for (const entry of queue) {
+      if (visited.has(entry.id)) continue;
+      visited.add(entry.id);
+      group.push(entry);
+      const parent = parents.get(entry.id);
+      if (parent) queue.push(parent);
+      for (const child of children.get(entry.id) ?? []) queue.push(child);
+    }
+    // 渲染和工具按顺序裁剪，先留最不能丢的一条，再补齐起因和结果。
+    group.sort((a, b) => a.created_at - b.created_at);
+    const correction = group.findLast(e => parents.has(e.id) && e.link.type === 'correction');
+    let first = correction ?? seed;
+    if (historical) first = earliest ? group[0] : seed;
+    else if (/结果|后来|后续|怎么样了/.test(query)) first = group.at(-1);
+    for (const entry of new Set([first, seed, group.at(-1), ...group])) {
+      if (shown.has(entry.id)) continue;
+      let why = '';
+      if (parents.has(entry.id)) why = entry.link.type === 'correction' ? '更正' : '后续';
+      else if (children.has(entry.id)) why = '起初';
+      if (correction && entry !== correction && entry.created_at <= correction.created_at) why = '当时的说法';
+      picked.push({ entry, sim: hit.sim, score: hit.sim, why });
+      if (picked.length >= limit) return picked;
+    }
+  }
+  return picked;
 }
 
 /**

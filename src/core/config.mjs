@@ -134,7 +134,7 @@ export const CONFIG_SPEC = [
     min: 0,
     max: 30,
     step: 1,
-    label: '「最近的事」最多列几条（不靠相似度，永远在场）',
+    label: '「最近的事」最多列几条（首轮和压缩后重放，平时只补变化）',
   },
   {
     key: 'recallFanout',
@@ -153,7 +153,7 @@ export const CONFIG_SPEC = [
     min: 0,
     max: 40,
     step: 1,
-    label: '按相似度最多捞几条正文进注入（0 = 只留最近的事）',
+    label: '召回旧事、更正和后续共用的条数上限（0 = 只留最近的事）',
   },
   {
     key: 'recallScoreRatio',

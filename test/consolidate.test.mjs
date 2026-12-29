@@ -3,6 +3,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 
 import { estimateTokens } from '../src/core/tokenize.mjs';
 import {
@@ -38,6 +39,7 @@ import {
   packArchive,
   unpackArchive,
   mergeArchives,
+  entryRef,
 } from '../src/core/archive.mjs';
 import {
   resolveConfig,
@@ -784,6 +786,401 @@ for (const mode of ['正常新建', '续写目标已删除', '续写内容换了
     assert.equal(reloaded.archive.manifest.diary_count, reloaded.archive.diary.length);
   });
 }
+
+/* ── 纠正、后续与长期称呼：全部使用合成数据 ── */
+
+function correctionArchive(text = '他说加班回家时喜欢我先给他出主意。', at = NOW) {
+  const archive = createEmptyArchive(at, 'synthetic');
+  archive.diary.push({
+    id: makeDiaryId(at, []),
+    date: '2026-03-09',
+    text,
+    summary: '合成旧事',
+    tags: [],
+    kind: 'chat',
+    salience: 0.6,
+    created_at: at,
+  });
+  return archive;
+}
+
+test('关联提示：extend 永远为 [1]，最近旧事沿用宿主编号，不暴露原始 id', () => {
+  const built = buildConsolidationInput({
+    extend: { id: 'private-entry-id', text: '旧片段。' },
+    recentDiary: '[2] 已展示的相关旧事。\n[3] 本会话另一条。',
+    transcript: '他：这件事后来有了变化。',
+  });
+  assert.match(built.user, /\[1\] 旧片段。/);
+  assert.match(built.user, /本轮可参考的旧事/);
+  assert.match(built.user, /编号仅在本轮有效/);
+  assert.match(built.user, /\[2\] 已展示的相关旧事。\n\[3\] 本会话另一条。/);
+  assert.doesNotMatch(built.user, /private-entry-id/);
+  assert.match(built.system, /correction/);
+  assert.match(built.system, /followup/);
+  assert.match(built.system, /临时例外/);
+});
+
+for (const [oldText, text] of [
+  ['他说加班回家时喜欢我先给他出主意。', '他说加班回家时不喜欢我先给他出主意。'],
+  ['他说加班回家时不喜欢我先给他出主意。', '他说加班回家时喜欢我先给他出主意。'],
+  ['他说面试安排在周三。', '他说面试安排在周五。'],
+  ['他说面试安排在12月3日。', '他说面试安排在12月5日。'],
+]) {
+  test(`纠正兜底：旧模型没给 link 也独立保留 ${text}`, () => {
+    const a = correctionArchive(oldText);
+    const before = JSON.stringify(a);
+    const result = applyConsolidation(a, { diary: { text } }, { now: NOW + 1, extendId: a.diary[0].id });
+    assert.equal(result.accepted, true);
+    assert.equal(result.appended, false);
+    assert.equal(result.archive.diary.length, 2);
+    assert.deepEqual(result.archive.diary[0], a.diary[0]);
+    assert.equal(result.archive.diary[1].text, text);
+    assert.deepEqual(result.archive.diary[1].link, { type: 'correction', ...entryRef(a.diary[0]) });
+    assert.equal(JSON.stringify(a), before);
+    assert.ok(!result.notes.some((note) => note.includes('字段不完整')));
+  });
+}
+
+test('明确关联：短编号指向复核目标，模型伪造的 id 和 digest 不落盘', () => {
+  const a = correctionArchive();
+  const result = applyConsolidation(a, {
+    diary: { text: '他改口了，回家想先把话说完。', link: { type: 'correction', target: 2, id: 'forged', digest: 'forged' } },
+  }, { now: NOW + 1, references: [null, a.diary[0]] });
+  assert.deepEqual(result.archive.diary[1].link, { type: 'correction', ...entryRef(a.diary[0]) });
+  assert.deepEqual(result.archive.diary[0], a.diary[0]);
+});
+
+for (const link of [
+  { type: 'correction', target: 0 },
+  { type: 'correction', target: 1.5 },
+  { type: 'correction', target: '1' },
+  { type: 'correction', target: 3 },
+  { type: 'correction', target: 1 },
+  { type: 'correction', id: 'raw-id', digest: 'raw-digest' },
+  { type: 'overwrite', target: 2 },
+]) {
+  test(`关联边界：无效或未复核目标不能直通 ${JSON.stringify(link)}`, () => {
+    const a = correctionArchive();
+    const result = applyConsolidation(a, { diary: { text: '他给窗台的小盆栽换了一个花盆。', link } }, {
+      now: NOW + 1, references: [null, a.diary[0]],
+    });
+    assert.equal(result.accepted, true);
+    assert.equal(result.archive.diary.at(-1).link, undefined);
+  });
+}
+
+test('关联边界：复核快照已失效或目标删除，不再建立关系', () => {
+  for (const deleted of [false, true]) {
+    const a = correctionArchive();
+    const stale = { ...a.diary[0] };
+    if (deleted) a.diary = [];
+    else a.diary[0].text = '他只想安静听收音机。';
+    const result = applyConsolidation(a, {
+      diary: { text: '这回他提到窗外下雪了。', link: { type: 'followup', target: 1 } },
+    }, { now: NOW + 1, references: [stale] });
+    assert.equal(result.archive.diary.at(-1).link, undefined);
+  }
+});
+
+test('无效 link 不能回落 extend，正文独立另记，纯 append 不动旧文', () => {
+  for (const link of [{ type: 'correction', target: 1 }, { type: 'followup', target: 9 }, { type: 'correction', id: 'raw-id' }]) {
+    const a = correctionArchive();
+    const text = '他说加班回家时不喜欢我先给他出主意。';
+    for (const field of ['text', 'append']) {
+      const result = applyConsolidation(a, { diary: { [field]: text, link } }, {
+        now: NOW + 1, references: [null], extendId: a.diary[0].id,
+      });
+      assert.equal(result.appended, false);
+      assert.deepEqual(result.archive.diary[0], a.diary[0]);
+      assert.equal(result.accepted, field === 'text');
+      assert.equal(result.archive.diary.length, field === 'text' ? 2 : 1);
+      assert.equal(result.archive.diary.at(-1).link, undefined);
+    }
+  }
+});
+
+test('纠正可写在 append 中，仍须独立保留旧文与来源', () => {
+  const a = correctionArchive();
+  const text = '他改口说，以后不想一回家就听建议。';
+  const result = applyConsolidation(a, { diary: { append: text } }, {
+    now: NOW + 1, extendId: a.diary[0].id, said: '我改口了，以后不想一回家就听建议。',
+  });
+  assert.equal(result.appended, false);
+  assert.equal(result.archive.diary[1].text, text);
+  assert.deepEqual(result.archive.diary[1].link, { type: 'correction', ...entryRef(a.diary[0]) });
+});
+
+test('模型重述旧全文再补否定时，只将真实纠正另记', () => {
+  const a = correctionArchive();
+  const extra = '他说加班回家时不喜欢我先给他出主意。';
+  const result = applyConsolidation(a, { diary: { text: a.diary[0].text + extra } }, {
+    now: NOW + 1, extendId: a.diary[0].id,
+  });
+  assert.equal(result.appended, false);
+  assert.deepEqual(result.archive.diary[0], a.diary[0]);
+  assert.equal(result.archive.diary[1].text, extra);
+  assert.deepEqual(result.archive.diary[1].link, { type: 'correction', ...entryRef(a.diary[0]) });
+});
+
+test('去掉开头的否定即使成为旧文子串，也必须独立保留纠正', () => {
+  for (const explicit of [false, true]) {
+    for (const field of ['text', 'append']) {
+      const a = correctionArchive('不喜欢我给建议。');
+      const text = '喜欢我给建议。';
+      const result = applyConsolidation(a, {
+        diary: { [field]: text, ...(explicit ? { link: { type: 'correction', target: 1 } } : {}) },
+      }, { now: NOW + 1, extendId: a.diary[0].id, references: [a.diary[0]] });
+      assert.equal(result.accepted, true);
+      assert.equal(result.appended, false);
+      assert.deepEqual(result.archive.diary[0], a.diary[0]);
+      assert.equal(result.archive.diary[1].text, text);
+      assert.deepEqual(result.archive.diary[1].link, { type: 'correction', ...entryRef(a.diary[0]) });
+    }
+  }
+});
+
+test('显式 correction 仍拦完全重复与普通子串，不能凭 link 伪造增量', () => {
+  const a = correctionArchive('不喜欢我给建议。');
+  for (const text of [a.diary[0].text, '我给建议。', '建议。']) {
+    for (const field of ['text', 'append']) {
+      const result = applyConsolidation(a, {
+        diary: { [field]: text, link: { type: 'correction', target: 1 } },
+      }, { now: NOW + 1, references: [a.diary[0]], said: '我改口了。' });
+      assert.equal(result.accepted, false);
+      assert.deepEqual(result.archive.diary, a.diary);
+    }
+  }
+});
+
+test('全文前缀后确有新增内容时不能被旧文包含检查误丢', () => {
+  for (const field of ['text', 'append']) {
+    const a = correctionArchive('不喜欢我给建议。');
+    const extra = '喜欢我给建议。';
+    const result = applyConsolidation(a, { diary: { [field]: a.diary[0].text + extra } }, {
+      now: NOW + 1, extendId: a.diary[0].id,
+    });
+    assert.equal(result.accepted, true);
+    assert.equal(result.appended, false);
+    assert.deepEqual(result.archive.diary[0], a.diary[0]);
+    assert.equal(result.archive.diary[1].text, extra);
+    assert.deepEqual(result.archive.diary[1].link, { type: 'correction', ...entryRef(a.diary[0]) });
+  }
+});
+
+test('临时例外即使模型标 correction，也只保留当轮 followup', () => {
+  const a = correctionArchive();
+  const text = '他说加班回家时不喜欢我先给他出主意。';
+  for (const said of ['今天先别给我出主意，只是这次。', '今天别给建议。', '这次我不想听建议。', '暂时不想听建议。']) {
+    for (const explicit of [false, true]) {
+      const result = applyConsolidation(a, { diary: { text, ...(explicit ? { link: { type: 'correction', target: 1 } } : {}) } }, {
+        now: NOW + 1, extendId: a.diary[0].id, references: [a.diary[0]], said,
+      });
+      assert.equal(result.archive.diary[1].link.type, 'followup');
+      assert.deepEqual(result.archive.diary[0], a.diary[0]);
+    }
+  }
+});
+
+test('今天收到改期通知是明确纠正，不能仅凭事件时间降为临时后续', () => {
+  for (const said of ['今天通知面试改到周五了。', '这次面试通知改到周五了。']) {
+    for (const explicit of [false, true]) {
+      const a = correctionArchive('他说面试安排在周三。');
+      const text = '他说面试安排在周五。';
+      const result = applyConsolidation(a, { diary: { text, ...(explicit ? { link: { type: 'correction', target: 1 } } : {}) } }, {
+        now: NOW + 1, extendId: a.diary[0].id, references: [a.diary[0]], said,
+      });
+      assert.equal(result.accepted, true);
+      assert.equal(result.appended, false);
+      assert.deepEqual(result.archive.diary[0], a.diary[0]);
+      assert.deepEqual(result.archive.diary[1].link, { type: 'correction', ...entryRef(a.diary[0]) });
+    }
+  }
+});
+
+test('普通重复和近义改写不能借关联字段绕过去重', () => {
+  const a = correctionArchive();
+  for (const text of [a.diary[0].text, '他说加班回家时喜欢我先给他出点主意。']) {
+    for (const type of [undefined, 'followup']) {
+      const result = applyConsolidation(a, { diary: { text, ...(type ? { link: { type, target: 1 } } : {}) } }, {
+        now: NOW + 1, extendId: a.diary[0].id, references: [a.diary[0]],
+      });
+      assert.equal(result.accepted, false);
+      assert.deepEqual(result.archive.diary, a.diary);
+    }
+  }
+});
+
+test('跨本地自然日只另记增量，旧正文、旧日期和摘要都不动', () => {
+  const yesterday = new Date(2026, 11, 1, 23, 59).getTime();
+  const now = new Date(2026, 11, 2, 0, 1).getTime();
+  const a = correctionArchive('他把收音机搬到了窗边。', yesterday);
+  for (const diary of [{ append: '后来修好了旋钮。' }, { text: `${a.diary[0].text}后来修好了旋钮。` }]) {
+    const result = applyConsolidation(a, { diary }, { now, extendId: a.diary[0].id });
+    assert.equal(result.accepted, true);
+    assert.equal(result.appended, false);
+    assert.deepEqual(result.archive.diary[0], a.diary[0]);
+    assert.equal(result.archive.diary[1].text, '后来修好了旋钮。');
+    assert.equal(result.archive.diary[1].date, '2026-12-02');
+    assert.match(result.archive.diary[1].id, /^d_20261202_/);
+    assert.deepEqual(result.archive.diary[1].link, { type: 'followup', ...entryRef(a.diary[0]) });
+  }
+});
+
+test('395 字旧文追加纠正不会因超限丢失，普通增量则另记 followup', () => {
+  const a = correctionArchive('他讲起修收音机的经过。' + '字'.repeat(384));
+  assert.equal(a.diary[0].text.length, 395);
+  for (const [append, type] of [
+    ['他改口了，以后不要一开口就给建议。', 'correction'],
+    ['旋钮装好以后，他给我听了一段雨声。', 'followup'],
+  ]) {
+    const result = applyConsolidation(a, { diary: { append } }, { now: NOW + 1, extendId: a.diary[0].id });
+    assert.equal(result.accepted, true);
+    assert.equal(result.archive.diary[1].text, append);
+    assert.equal(result.archive.diary[1].link.type, type);
+    assert.deepEqual(result.archive.diary[0], a.diary[0]);
+  }
+});
+
+test('已经被其他日记引用的目标不再就地续写，指纹保持可追溯', () => {
+  const a = correctionArchive('他把收音机搬到了窗边。');
+  a.diary.push({ ...a.diary[0], id: 'synthetic-reference', text: '他后来改口了。', link: { type: 'correction', ...entryRef(a.diary[0]) } });
+  const result = applyConsolidation(a, { diary: { append: '他又修好了旋钮。' } }, { now: NOW + 1, extendId: a.diary[0].id });
+  assert.equal(result.appended, false);
+  assert.equal(result.archive.diary.length, 3);
+  assert.deepEqual(result.archive.diary.slice(0, 2), a.diary);
+  assert.deepEqual(result.archive.diary[2].link, { type: 'followup', ...entryRef(a.diary[0]) });
+});
+
+test('同日普通续写仍合并增量，清空摘要且不产生丢弃说明', () => {
+  const a = correctionArchive('他把收音机搬到了窗边。');
+  const result = applyConsolidation(a, { diary: { append: '他又修好了旋钮。' } }, { now: NOW + 1, extendId: a.diary[0].id });
+  assert.equal(result.appended, true);
+  assert.equal(result.archive.diary.length, 1);
+  assert.equal(result.archive.diary[0].text, `${a.diary[0].text}\n他又修好了旋钮。`);
+  assert.equal(result.archive.diary[0].summary, '');
+  assert.ok(!result.notes.some((note) => note.includes('丢弃')));
+});
+
+test('普通招呼即使模型主动填 nickname，也不覆盖长期称呼和来源', () => {
+  const a = correctionArchive('他给我起名，以后叫我小水滴。');
+  a.relationship.nickname = '小水滴';
+  a.relationship.nickname_source = entryRef(a.diary[0]);
+  const result = applyConsolidation(a, {
+    diary: { text: '他管我叫小云朵。朋友叫小云朵。' }, relationship: { nickname: '小云朵' },
+  }, { now: NOW + 1, said: '小云朵，今天在吗？' });
+  assert.equal(result.archive.relationship.nickname, '小水滴');
+  assert.deepEqual(result.archive.relationship.nickname_source, a.relationship.nickname_source);
+  assert.equal(result.archive.diary[1].text, '他管我叫小云朵。朋友叫[某人]。');
+});
+
+test('当面招呼保护本轮简短摘要中的称呼，同名第三方仍脱敏', () => {
+  const a = createEmptyArchive(NOW, 'synthetic');
+  const result = applyConsolidation(a, {
+    diary: { text: '他摸摸头叫我小肥鱼。朋友叫小肥鱼。', summary: '叫小肥鱼。朋友叫小肥鱼。' },
+    relationship: { nickname: '小肥鱼' },
+  }, { now: NOW, said: '小肥鱼，摸摸头。朋友叫小肥鱼。' });
+  assert.equal(result.archive.diary[0].text, '他摸摸头叫我小肥鱼。朋友叫[某人]。');
+  assert.equal(result.archive.diary[0].summary, '叫小肥鱼。朋友叫[某人]。');
+  assert.equal(result.archive.relationship.nickname, a.relationship.nickname);
+  assert.equal(result.archive.relationship.nickname_source, undefined);
+});
+
+for (const said of ['以后叫你小云朵', '我以后还叫你小云朵', '你以后就叫小云朵', '我给你起名叫“小云朵”', '我把你改名为小云朵']) {
+  test(`永久起名绑定实际写入来源：${said}`, () => {
+    const a = createEmptyArchive(NOW, 'synthetic');
+    const result = applyConsolidation(a, {
+      diary: { text: '他叫我小云朵。朋友叫小云朵。' }, relationship: { nickname: '小云朵' },
+    }, { now: NOW, said });
+    assert.equal(result.archive.relationship.nickname, '小云朵');
+    assert.deepEqual(result.archive.relationship.nickname_source, entryRef(result.archive.diary[0]));
+    assert.equal(result.archive.diary[0].text, '他叫我小云朵。朋友叫[某人]。');
+  });
+}
+
+for (const said of [
+  '今天暂时叫你小云朵', '以后叫你小云朵？', '别叫你小云朵', '我叫小云朵',
+  '我叫他小云朵', '朋友叫小云朵', '他说“以后叫你小云朵”', '小云朵，今天在吗？',
+]) {
+  test(`称呼方向和临时性不生成永久关系：${said}`, () => {
+    const a = createEmptyArchive(NOW, 'synthetic');
+    const result = applyConsolidation(a, { relationship: { nickname: '小云朵' } }, { now: NOW, said });
+    assert.equal(result.archive.relationship.nickname, a.relationship.nickname);
+    assert.equal(result.archive.relationship.nickname_source, undefined);
+    assert.equal(result.archive.diary.length, 0);
+  });
+}
+
+test('仅关系 patch 无 skip 且明确起名时保存可撤销的日记来源', () => {
+  for (const skip of [undefined, false]) {
+    const result = applyConsolidation(createEmptyArchive(NOW, 'synthetic'), {
+      skip, relationship: { nickname: '小云朵' },
+    }, { now: NOW, said: '以后叫你小云朵' });
+    assert.equal(result.accepted, true);
+    assert.equal(result.archive.diary.length, 1);
+    assert.match(result.archive.diary[0].text, /以后叫我小云朵/);
+    assert.deepEqual(result.archive.relationship.nickname_source, entryRef(result.archive.diary[0]));
+  }
+});
+
+test('skip 始终跳过，即使明确起名也不写日记、昵称、来源或熟悉度', () => {
+  const a = correctionArchive();
+  const before = JSON.stringify(a);
+  for (const nickname of [undefined, '小云朵']) {
+    const result = applyConsolidation(a, {
+      skip: true,
+      diary: { text: '他给我起名叫小云朵。' },
+      relationship: { nickname, familiarityDelta: 0.05 },
+    }, { now: NOW + 1, said: '以后叫你小云朵' });
+    assert.equal(result.accepted, false);
+    assert.equal(result.reason, 'skip');
+    assert.deepEqual(result.archive, a);
+    assert.equal(JSON.stringify(a), before);
+  }
+});
+
+test('“你叫我小明”不能把“我小明”解析为助手的新称呼', () => {
+  const a = createEmptyArchive(NOW, 'synthetic');
+  a.relationship.nickname = '小水滴';
+  const result = applyConsolidation(a, { relationship: { nickname: '我小明' } }, {
+    now: NOW, said: '你叫我小明',
+  });
+  assert.equal(result.archive.relationship.nickname, '小水滴');
+  assert.equal(result.archive.relationship.nickname_source, undefined);
+  assert.equal(result.archive.diary.length, 0);
+});
+
+test('续写昵称来源时同步更新指纹，既有无来源昵称保持原样', () => {
+  for (const sourced of [true, false]) {
+    const a = correctionArchive('他叫我小云朵。');
+    a.relationship.nickname = '小云朵';
+    if (sourced) a.relationship.nickname_source = entryRef(a.diary[0]);
+    const result = applyConsolidation(a, { diary: { append: '他画了一朵云，给我看。' } }, { now: NOW + 1, extendId: a.diary[0].id });
+    assert.equal(result.appended, true);
+    assert.equal(result.archive.relationship.nickname, '小云朵');
+    assert.deepEqual(result.archive.relationship.nickname_source, sourced ? entryRef(result.archive.diary[0]) : undefined);
+    if (sourced) assert.notDeepEqual(result.archive.relationship.nickname_source, a.relationship.nickname_source);
+  }
+});
+
+test('新日记的本地自然日与 ID 一致，覆盖上海凌晨和负时区月末', () => {
+  const moduleUrl = new URL('../src/core/consolidate.mjs', import.meta.url).href;
+  const archiveUrl = new URL('../src/core/archive.mjs', import.meta.url).href;
+  for (const [tz, iso, date] of [
+    ['Asia/Shanghai', '2026-12-01T00:30:00+08:00', '2026-12-01'],
+    ['America/Los_Angeles', '2026-11-30T23:30:00-08:00', '2026-11-30'],
+  ]) {
+    const script = `import { applyConsolidation } from ${JSON.stringify(moduleUrl)};
+      import { createEmptyArchive } from ${JSON.stringify(archiveUrl)};
+      const now = Date.parse(${JSON.stringify(iso)});
+      const result = applyConsolidation(createEmptyArchive(now, 'synthetic'), {diary:{text:'他给收音机换了旋钮。'}}, {now});
+      console.log(JSON.stringify(result.archive.diary[0]));`;
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, TZ: tz }, encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    const entry = JSON.parse(run.stdout);
+    assert.equal(entry.date, date);
+    assert.ok(entry.id.startsWith(`d_${date.replaceAll('-', '')}_`));
+  }
+});
 
 /* ── 词汇表：端到端验证抓出来的回归 ── */
 
