@@ -48,7 +48,7 @@ test('隐私: 正常的项目文件一个都不误伤', () => {
     'package.json',
     'README.md',
     'CHANGELOG.md',
-    'SPEC.md',
+    'docs/设计说明.md',
     'AGENTS.md',
     'LICENSE',
     '/locale/zh.json',

@@ -16,9 +16,7 @@
  *
  * ── 为什么"文档一致性"要单独列一类 ──
  *
- * 踩过：改了默认预算却只 grep 了 README，漏了 AGENTS.md 和 SPEC.md 里
- * 那几处 700，SPEC 里那块 ❄️ 还指着过期的数 ——
- * **冻结标记指错方向比没标记更糟。**
+ * 默认预算调整时，除了 README 也要检查开发约定和设计说明。
  *
  * 所以这一项不是"检查文档写得好不好"，是**把文档里的数字当断言去验证**。
  *
@@ -92,7 +90,7 @@ if (pkg) {
   }
 }
 
-for (const f of ['LICENSE', 'README.md', 'SPEC.md', 'AGENTS.md', 'cordis.patch.yml', 'src/host/index.mjs', 'src/client/index.js']) {
+for (const f of ['LICENSE', 'README.md', 'docs/设计说明.md', 'AGENTS.md', 'cordis.patch.yml', 'src/host/index.mjs', 'src/client/index.js']) {
   if (!exists(f)) fail('发布', `缺文件：${f}`);
 }
 if (!exists('LICENSE')) fail('发布', '没有 LICENSE —— 别人不敢用');
@@ -156,7 +154,7 @@ try {
 
 /* ═══════════════ 3. 文档一致性（把文档当断言验） ═══════════════ */
 
-const docs = ['README.md', 'SPEC.md', 'AGENTS.md', 'docs/本地开发与验证.md']
+const docs = ['README.md', 'docs/设计说明.md', 'AGENTS.md', 'docs/本地开发与验证.md']
   .map((n) => ({ name: n, text: read(n) ?? '' }))
   .filter((d) => d.text !== '');
 
@@ -199,9 +197,7 @@ if (testCount !== null) {
 
 // 预算 token 数：读配置默认值，再对文档
 //
-// ⚠️ 这里**不能**用"约 N token"这种宽泛模式 —— `SPEC.md` 里
-// "判断每条约 180 token" 是一句真实的度量，不是预算声明。
-// 只认明确在说预算/自我记忆大小 的写法。
+// 只匹配明确的记忆预算声明，避免把单次调用的用量误当成预算。
 let budget = null;
 try {
   const cfg = read('src/core/config.mjs') ?? '';

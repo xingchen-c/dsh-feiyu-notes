@@ -82,4 +82,4 @@ dsh plugin --profile desktop add "link:$PWD"
 node --test
 ```
 
-[本地开发与排错](docs/本地开发与验证.md) · [工作原理](SPEC.md) · [维护工具](tools/README.md) · [更新记录](CHANGELOG.md) · [MIT 许可](LICENSE)
+[本地开发与排错](docs/本地开发与验证.md) · [工作原理](docs/设计说明.md) · [维护工具](tools/README.md) · [更新记录](CHANGELOG.md) · [MIT 许可](LICENSE)

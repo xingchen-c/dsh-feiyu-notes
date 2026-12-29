@@ -24,7 +24,7 @@
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
-    "SPEC.md",
+    "docs/设计说明.md",
     "docs/本地开发与验证.md",
     "tools/README.md",
     "tools/check-patch-yaml.mjs",
