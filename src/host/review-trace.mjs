@@ -1,8 +1,7 @@
-import { SUPPRESS_RE } from '../core/gate.mjs';
+import { REVIEW_COMMANDS, SUPPRESS_RE } from '../core/gate.mjs';
 import { scrub } from '../core/privacy.mjs';
 
 const pendingReads = new WeakMap();
-const COMMAND_RE = /开始整理手记|继续整理手记|查看整理进度|整理下一组手记/;
 const WINDOW_MS = 120_000;
 const EXCERPT_LIMIT = 160;
 const READ_ERROR = '无法读取日记依据，请稍后重试。';
@@ -107,13 +106,13 @@ function collectTurns(events, inheritedEventCount, options) {
         .map((block) => block.text)
         .join('\n')
         .trim();
-      if (active && SUPPRESS_RE.test(text)) active.rejected = true;
+      if (active && (SUPPRESS_RE.test(text) || REVIEW_COMMANDS.some(command => text.includes(command)))) active.rejected = true;
       if (event.data?.source?.kind === 'user' && text) {
         const clean = scrub(text, { ...options, userSpeech: true });
         const message = { seq: event.seq, time: event.time, text: clean.text };
         messages.push(message);
         if (active && clean.blocked) active.rejected = true;
-        if (active && !inherited && !COMMAND_RE.test(text) && event.time >= active.start &&
+        if (active && !inherited && event.time >= active.start &&
             (event.surfaceOp === undefined || event.surfaceOp === 'append') &&
             !event.sourceEventSeqs?.length) {
           active.messages.push(message);

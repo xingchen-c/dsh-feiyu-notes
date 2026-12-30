@@ -1450,6 +1450,174 @@ function reviewTurn(h, text, id = 'reviewer') {
   };
 }
 
+// 4.5 保存的首组没有草稿键、版本、独立来源或全局进度。
+async function withReviewedGroup(run) {
+  const seed = makeSeed();
+  seed.diary = Array.from({ length: 21 }, (_, i) => normalizeDiaryEntry({
+    id: `d_book_${i}`, created_at: Date.UTC(2025, i === 20 ? 6 : 5, 8, 12, i),
+    date: i === 20 ? '2025-07-08' : '2025-06-08', session: 'library',
+    text: i === 20 ? '那册蓝皮书终于还给了图书馆。' : `在阅览室里找到第${i}张借书卡。`,
+  }));
+  const drafts = Array.from({ length: 7 }, (_, i) => ({
+    ids: [`d_book_${i}`], kind: '感想', stage: '重温', text: i ? `借书卡上的字迹${i}。` : '7 月 8 日还了蓝皮书。',
+  }));
+  const state = { groups: [{ pass: 3, refs: seed.diary.slice(0, 20).map(entryRef), drafts }] };
+  await withHome(async home => {
+    const dir = path.join(dataDirFor(home), 'review');
+    await mkdir(dir);
+    const read = async (file = 'progress.json') => JSON.parse(await readFile(path.join(dir, file), 'utf8'));
+    await writeFile(path.join(dir, 'progress.json'), JSON.stringify(state));
+    await run(await seededHarness(home), read, state, home);
+  }, { seed });
+}
+
+test('host: 整理手记跨组追溯未读后续，旧七条原样保留，修订不推进组别', async () => {
+  await withReviewedGroup(async (h, read, original, home) => {
+    const turn = reviewTurn(h, '继续整理手记');
+    const [id, later] = ['d_book_0', 'd_book_20'];
+    const query = { id, query: '蓝皮书' };
+    assert.equal((await turn.call('trace', query)).ok, false);
+    const first = await turn.ok('review');
+    assert.equal(first.notes.length, 7);
+    const note = first.notes[0];
+    assert.equal(note.missingDate, '7 月 8 日');
+    const patch = { group: 1, key: note.key, text: '7 月 8 日，蓝皮书确实还了。', kind: '更正', ids: [id, later] };
+    assert.equal((await turn.call('revise', patch)).ok, false);
+    assert.equal((await turn.call('revise', { ...patch, ids: [id] })).ok, false);
+    const found = await turn.ok('trace', query);
+    assert.deepEqual(found.related.map(e => e.id), [later]);
+    assert.equal((await turn.call('trace', { id: later, query: '借书卡' })).ok, false);
+    assert.equal((await turn.call('revise', { ...patch, text: '07-09 还的。' })).ok, false);
+    assert.deepEqual(await read(), original);
+    assert.equal((await turn.ok('revise', patch)).version, 2);
+    assert.equal((await turn.call('revise', patch)).ok, false);
+    const stored = await read();
+    assert.deepEqual(await read('previous.json'), original);
+    assert.deepEqual(stored.groups[0].drafts.map(({ revisions, ...old }) => old), original.groups[0].drafts);
+    assert.equal(stored.groups[0].refs.length, 20);
+    const fresh = await seededHarness(home);
+    const after = await reviewTurn(fresh, '继续整理手记').ok('review');
+    assert.equal(after.remaining, 1);
+    assert.equal(after.notes[0].version, 2);
+    assert.equal(after.notes[0].missingDate, undefined);
+    assert.equal(after.notes[0].text, patch.text);
+    assert.equal(after.notes[0].revisions, undefined);
+    assert.deepEqual((await reviewTurn(fresh, '整理下一组手记').ok('review')).rows.map(e => e.id), [later]);
+    assert.equal(await fresh.provided.get('feiyuMemory').forget(later), true);
+    for (const file of ['progress.json', 'previous.json']) {
+      const data = await read(file);
+      assert.equal(data.groups[0].drafts.length, 7);
+      assert.equal(data.groups[0].drafts[0].needsReview, true);
+      assert.ok(!JSON.stringify(data).includes(patch.text));
+    }
+    assert.equal(h.requests.length + fresh.requests.length, 0);
+  });
+});
+
+test('host: 整理手记只允许已读组补记或撤回；过期版本、密钥和越界依据不写入', async () => {
+  await withReviewedGroup(async (h, read, original) => {
+    const turn = reviewTurn(h, '继续整理手记');
+    const add = { group: 1, kind: '瞬间', ids: ['d_book_19'], text: '最后一张卡片边角折了。' };
+    assert.equal((await turn.call('revise', add)).ok, false);
+    const { notes } = await turn.ok('review');
+    for (const patch of [{ text: 'sk-' + 'b'.repeat(24) }, { key: 'fake' }, { kind: '撤回' }, { group: 2 }, { ids: ['d_book_20'] }]) {
+      assert.equal((await turn.call('revise', { ...add, ...patch })).ok, false);
+    }
+    assert.deepEqual(await read(), original);
+    await turn.ok('revise', add);
+    assert.equal((await turn.call('revise', add)).ok, false);
+    const change = { group: 1, key: notes[2].key, kind: '撤回', ids: notes[2].ids, text: '我把两张卡片当成了一张。' };
+    const stale = reviewTurn(h, '继续整理手记', 'second');
+    await stale.ok('review');
+    await turn.ok('revise', change);
+    assert.equal((await stale.call('revise', change)).ok, false);
+    const updated = await turn.ok('review');
+    assert.equal(updated.notes[2].kind, '撤回');
+    assert.equal(updated.notes.at(-1).text, add.text);
+    assert.equal((await read()).groups[0].drafts[2].text, original.groups[0].drafts[2].text);
+  });
+});
+
+test('host: 整理手记全局回顾必须全部读完，逐组筛选跨重启续读，结论只留草稿', async () => {
+  await withReviewedGroup(async (h, read, original, home) => {
+    const global = () => reviewTurn(h, '全局回顾手记');
+    assert.equal((await global().call('review')).ok, false);
+    const next = reviewTurn(h, '整理下一组手记');
+    const start = await next.ok('review');
+    assert.equal((await reviewTurn(h, '全局回顾手记', 'other').call('review')).ok, false);
+    const item = { text: '书还回去了。', kind: '瞬间', ids: ['d_book_20'] };
+    await next.ok('reflect', { token: start.token, items: [item] });
+    for (let i = 0; i < 2; i++) await next.ok('reflect', { token: (await next.ok('review')).token, items: [] });
+    const first = global();
+    const a = await first.ok('review');
+    assert.equal(a.stage, '逐组回顾');
+    const choose = { token: a.token, items: [], keep: [a.notes[1].key] };
+    assert.equal((await first.call('reflect', { ...choose, keep: [a.notes[0].key] })).ok, false);
+    assert.equal((await first.ok('reflect', choose)).reviewed, 1);
+    assert.equal((await first.call('reflect', choose)).ok, false);
+    const fresh = await seededHarness(home);
+    const status = await reviewTurn(fresh, '查看整理进度').ok('review_status');
+    assert.deepEqual(status.overview, { ready: true, reviewed: 1, done: false });
+    const turn = reviewTurn(fresh, '全局回顾手记');
+    const b = await turn.ok('review');
+    assert.equal(b.notes[0].text, item.text);
+    await turn.ok('reflect', { token: b.token, items: [], keep: [b.notes[0].key] });
+    const last = await turn.ok('review');
+    assert.equal(last.stage, '全局沉淀');
+    assert.deepEqual(last.notes.map(n => n.group), [1, 2]);
+    assert.deepEqual(last.notes.map(n => n.sourceGroups), [[1], [2]]);
+    const summary = { text: '借书卡和归还的蓝皮书让我想起第一次去图书馆。', kind: '关联', ids: ['d_book_1', 'd_book_20'] };
+    const submit = { token: last.token, items: [summary] };
+    assert.equal((await turn.call('reflect', submit)).ok, false);
+    await turn.ok('review', { group: 1 });
+    await turn.ok('review', { group: 2 });
+    assert.equal((await turn.call('reflect', { ...submit, items: [{ ...summary, ids: ['d_book_2', 'd_book_20'] }] })).ok, false);
+    assert.equal((await turn.ok('reflect', submit)).done, true);
+    assert.equal((await turn.ok('review')).notes[0].text, summary.text);
+    assert.deepEqual((await read()).groups[0], original.groups[0]);
+    const svc = fresh.provided.get('feiyuMemory');
+    assert.ok(!JSON.stringify(await svc.snapshot()).includes(summary.text));
+    assert.equal(await svc.forget('d_book_1'), true);
+    for (const file of ['progress.json', 'previous.json']) assert.equal((await read(file)).overview, undefined);
+    assert.equal(h.requests.length + fresh.requests.length, 0);
+  });
+});
+
+test('host: 整理手记跨组来源独立于组进度，撤回后不沿用旧回顾', async () => {
+  const seed = makeSeed();
+  seed.diary = Array.from({ length: 21 }, (_, i) => normalizeDiaryEntry({
+    id: `d_${i}`, created_at: NOW + i, text: i === 20 ? '那把小提琴还在琴行。' : `第${i}封信。`,
+  }));
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const first = reviewTurn(h, '开始整理手记');
+    const { token } = await first.ok('review');
+    const note = { kind: '关联', text: '第一封信里提到的小提琴后来又出现了。', ids: ['d_0', 'd_20'] };
+    await first.ok('trace', { id: 'd_0', query: '小提琴' });
+    await first.ok('reflect', { token, items: [note] });
+    assert.equal((await first.ok('review')).notes[0].text, note.text);
+    for (let i = 0; i < 2; i++) await first.ok('reflect', { token: (await first.ok('review')).token, items: [] });
+    const second = reviewTurn(h, '整理下一组手记');
+    for (let i = 0; i < 3; i++) await second.ok('reflect', { token: (await second.ok('review')).token, items: [] });
+    const turn = reviewTurn(h, '全局回顾手记');
+    const page = await turn.ok('review');
+    await turn.ok('reflect', { token: page.token, keep: [page.notes[0].key], items: [] });
+    const stale = await turn.ok('review');
+    const { notes } = await turn.ok('review', { group: 1 });
+    await turn.ok('revise', { group: 1, key: notes[0].key, kind: '撤回', text: '不是同一把琴。', ids: ['d_0'] });
+    assert.equal((await turn.call('reflect', { token: stale.token, keep: [], items: [] })).ok, false);
+    const restarted = await turn.ok('review');
+    assert.equal(restarted.reviewed, 0);
+    assert.deepEqual(restarted.notes, []);
+    assert.equal(await h.provided.get('feiyuMemory').burn(), true);
+    assert.equal((await turn.call('review')).ok, false);
+    for (const file of ['progress.json', 'previous.json']) {
+      const data = JSON.parse(await readFile(path.join(dataDirFor(home), 'review', file), 'utf8'));
+      assert.deepEqual(data, { groups: [] });
+    }
+  }, { seed });
+});
+
 test('host: 整理手记只认当轮真人口令，进度只读，整轮不进入后台', async () => {
   await withHome(async home => {
     const h = await seededHarness(home);
