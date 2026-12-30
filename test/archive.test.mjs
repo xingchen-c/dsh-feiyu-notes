@@ -78,6 +78,43 @@ test('archive: .dshpack 往返一致', () => {
   assert.ok(b.persona.includes('蓝色大肥鱼'));
 });
 
+test('archive: 读写和打包恢复摘要治理、模型统计及衰减时间', () => {
+  const a = sampleArchive();
+  Object.assign(a.manifest, {
+    last_decay_at: NOW - 3600000,
+    summary_backfill: {
+      total: 2, done: 0, state: 'error', reason: 'truncated', at: NOW,
+      failures: 2, batchSize: 1, lastReason: 'truncated',
+      failed: [{ ...entryRef(a.diary[0]), attempts: 2, reason: 'truncated' }],
+    },
+    model_stats: {
+      summary: { calls: 2, succeeded: 0, successRate: 0, elapsedMs: 20, inputTokens: 100, outputTokens: 4000, cacheReadTokens: null, lastReason: 'truncated', lastFailure: 'truncated' },
+    },
+    pick_stats: { at: NOW, entries: 2, lines: 1, inputTokens: 20 },
+  });
+  const files = archiveToFiles(a).map(f => ({ name: f.name, text: () => f.data }));
+  const loaded = archiveFromFiles(files, { now: NOW });
+  const unpacked = unpackArchive(packArchive(loaded.archive), { now: NOW });
+  assert.deepEqual(loaded.warnings, []);
+  assert.equal(unpacked.ok, true);
+  for (const restored of [loaded.archive, unpacked.archive]) {
+    for (const key of ['last_decay_at', 'summary_backfill', 'model_stats', 'pick_stats']) {
+      assert.deepEqual(restored.manifest[key], a.manifest[key]);
+    }
+    assert.equal(restored.diary[0].text, a.diary[0].text);
+  }
+});
+
+test('archive: 缺省或类型错误的诊断字段不妨碍读取旧档案', () => {
+  const a = sampleArchive();
+  Object.assign(a.manifest, { last_decay_at: 'bad', summary_backfill: [], model_stats: 'bad', pick_stats: 5 });
+  const { archive, ok } = unpackArchive(packArchive(a), { now: NOW });
+  assert.equal(ok, true);
+  for (const key of ['last_decay_at', 'summary_backfill', 'model_stats', 'pick_stats']) {
+    assert.equal(archive.manifest[key], undefined);
+  }
+});
+
 test('archive: 日期跨月会拆成多个 jsonl 文件', () => {
   const a = createEmptyArchive(NOW, 'x');
   a.diary.push(

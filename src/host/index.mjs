@@ -34,6 +34,7 @@ import {
   DIARY_DIR,
   PERSONA_FILE,
   normalizeDiaryEntry,
+  entryRef,
 } from '../core/archive.mjs';
 // 原来的 evaluateGate 那套关键词闸门拆了（见 turn-stopping 里的注释）。
 // SUPPRESS_RE 留着 —— "别记"是用户的控制，不是启发式。
@@ -405,7 +406,7 @@ export function apply(ctx, rawConfig) {
   };
   const warn = (...args) => emit('warn', args);
 
-  // 统计本次运行的模型请求；模型有有效答复不等于日记已经写盘。
+  // 统计随档案恢复；模型有有效答复不等于日记已经写盘。
   const diagnostics = { tasks: {}, lastRecord: null, summary: null };
 
   function cleanForModel(text, userSpeech = false) {
@@ -472,6 +473,7 @@ export function apply(ctx, rawConfig) {
     stats.successRate = stats.succeeded / stats.calls;
     stats.elapsedMs += run.ms;
     stats.lastReason = reason;
+    if (reason) stats.lastFailure = reason;
     for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens']) {
       const n = run.usage?.[key];
       if (Number.isFinite(n)) stats[key] = (stats[key] ?? 0) + n;
@@ -542,7 +544,7 @@ export function apply(ctx, rawConfig) {
    *
    * —— 为什么后台跑、分批 ——
    * 两百多条是二十几次模型调用。同步跑会把启动卡成几十秒，那比没有 summary 还糟。
-   * 每批 5 条、批间隔 1.5 秒。连续三批没有有效摘要时暂停到下次启动。
+    * 每批至多 5 条，截断或格式无效时缩批；连续三次无效冷却一小时，由后续真人轮重试。
    *
    * —— 为什么要等 llm ——
    * 2026-10-28 踩过的坑：插件 apply 的时候 llm 服务还没挂上，
@@ -558,10 +560,25 @@ export function apply(ctx, rawConfig) {
   let backfillPaused = false;
   async function backfillSummaries(sessionId) {
     const generation = archiveGeneration;
-    if (backfillRunning === generation || backfillPaused) return;
+    if (backfillRunning === generation) return;
     backfillRunning = generation;
     try {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const previous = diagnostics.summary ?? archive.manifest.summary_backfill ?? {};
+      let fails = previous.failures ?? 0;
+      let batchSize = previous.batchSize ?? 5;
+      let lastReason = previous.lastReason ?? previous.reason ?? null;
+      let failed = previous.failed ?? [];
+      if (backfillPaused || fails >= 3) {
+        if (Date.now() - (previous.at ?? Date.now()) < 3600000) {
+          backfillPaused = true;
+          return;
+        }
+        backfillPaused = false;
+        fails = 0;
+        // 整体暂态故障可以重试，已跳过的内容/格式问题继续避让。
+        failed = failed.filter(item => !['timeout', 'stream_error', 'aborted'].includes(item.reason));
+      }
 
       const pending = () =>
         archive.diary.filter(
@@ -576,6 +593,10 @@ export function apply(ctx, rawConfig) {
       // 原来这里是先写 starting 再判断"有没有要补的" —— 结果 241 条全补完之后，
       // 下一次调用又把状态盖回 starting，界面上看着像永远卡住。
       if (pending().length === 0) return;
+      // 只保存来源指纹，不把正文复制进诊断；正文变化后可以重新补。
+      failed = failed.filter(item => pending().some(e => e.id === item.id && entryRef(e).digest === item.digest));
+      const eligible = () => pending().filter(e => !failed.some(item => item.id === e.id && item.attempts >= 2));
+      if (failed.length && eligible().length === 0 && fails === 0) return;
 
       // ── 先留痕，再干活 ──
       //
@@ -585,7 +606,9 @@ export function apply(ctx, rawConfig) {
       //
       // 现在：进门第一件事就是写状态 + 立刻落盘。
       // 哪怕下一步就卡死，你也能从 manifest 里看到它走到哪儿了。
-      if (!await markBackfill(pending().length, 0, 'starting', null, generation)) return;
+      const total = pending().length;
+      let done = 0;
+      if (!await markBackfill(total, done, 'starting', null, generation, { failures: fails, batchSize, failed, lastReason })) return;
 
       // 等 llm 和模型信息就绪
       //
@@ -615,18 +638,13 @@ export function apply(ctx, rawConfig) {
         return;
       }
 
-      const total = pending().length;
-      if (total === 0) {
-        await markBackfill(total, 0, 'done', null, generation);
-        return;
-      }
       log(`补总结：${total} 条还没有，后台分批补`);
 
-      let done = 0;
-      let fails = 0;
       for (let round = 0; round < 160; round++) {
-        if (generation !== archiveGeneration) return;
-        const todo = pending().slice(0, 5);
+        if (generation !== archiveGeneration || abort.signal.aborted) return;
+        // 单篇失败两次后先让后面的条目继续；全库无效仍最多尝试三次。
+        const candidates = eligible();
+        const todo = (candidates.length ? candidates : fails > 0 && fails < 3 ? pending() : []).slice(0, batchSize);
         if (todo.length === 0) break;
 
         const llmP = ctx.get('llm');
@@ -644,7 +662,7 @@ export function apply(ctx, rawConfig) {
           sessionId, purpose: 'feiyu-notes-summary', provider, model,
           system: built.system,
           messages: [{ role: 'user', content: [{ type: 'text', text: built.user }] }],
-          maxTokens: 600, temperature: 0,
+          maxTokens: 2000, temperature: 0,
           ...(config.reasoningEffort?.trim() ? { reasoningEffort: config.reasoningEffort.trim() } : {}),
         });
         const parsed = parseSummaryOutcome(run.text);
@@ -652,6 +670,8 @@ export function apply(ctx, rawConfig) {
         const map = parsed.map;
         if (reason) map.clear();
         // 排队期间原文可能已被续写、删除或已有摘要。只在实际写入时核对。
+        const failuresBefore = fails;
+        let shrinking = false;
         const saved = await persist(base => {
           if (generation !== archiveGeneration) return null;
           for (const id of map.keys()) {
@@ -663,31 +683,51 @@ export function apply(ctx, rawConfig) {
               map.delete(id);
               reason = 'source_changed';
             } else {
-              map.set(id, cleanForModel(map.get(id)));
+              const summary = cleanForModel(map.get(id)).trim();
+              if (summary) map.set(id, summary);
+              else {
+                map.delete(id);
+                reason ??= 'no_items';
+              }
             }
           }
           if (map.size) reason = null;
           recordTask(run, reason);
-          fails = map.size ? 0 : fails + 1;
+          if (reason) lastReason = reason;
+          shrinking = !map.size && todo.length > 1 && ['truncated', 'stream_error', 'empty', 'invalid_json', 'invalid_format', 'no_items', 'id_mismatch'].includes(reason);
+          if (shrinking) batchSize = Math.max(1, Math.floor(todo.length / 2));
+          else fails = map.size ? 0 : fails + 1;
+          for (const source of todo) {
+            if (map.has(source.id)) {
+              failed = failed.filter(item => item.id !== source.id);
+            } else if (todo.length === 1 && reason !== 'source_changed' && reason !== 'aborted') {
+              const prior = failed.find(item => item.id === source.id);
+              failed = failed.filter(item => item.id !== source.id);
+              failed.push({ ...entryRef(source), attempts: (prior?.attempts ?? 0) + 1, reason });
+            }
+          }
           const next = map.size ? applySummaries(base, map, Date.now()) : base;
-          const stop = fails >= 3 || ['stream_error', 'timeout', 'truncated', 'aborted'].includes(reason);
+          const stop = fails >= 3 || ['timeout', 'aborted'].includes(reason);
           next.manifest.summary_backfill = {
             total, done: done + map.size, state: stop ? 'error' : 'running', reason, at: Date.now(),
+            failures: fails, batchSize, failed, lastReason,
           };
           return next;
         });
         if (generation !== archiveGeneration) return;
         if (!saved) {
-          diagnostics.summary = { total, done, state: 'error', reason: 'write_failed' };
+          fails = failuresBefore + 1;
+          backfillPaused = fails >= 3;
+          diagnostics.summary = { total, done, state: 'error', reason: 'write_failed', lastReason: 'write_failed', failures: fails, batchSize, failed, at: Date.now() };
           return;
         }
         diagnostics.summary = archive.manifest.summary_backfill;
         if (fails >= 3) backfillPaused = true;
         if (diagnostics.summary.state === 'error') return;
         done += map.size;
-        if (pending().length) await sleep(map.size ? 1500 : 2000);
+        if (pending().length) await sleep(shrinking ? 0 : map.size ? 1500 : 2000);
       }
-      await markBackfill(total, done, pending().length ? 'stopped' : 'done', null, generation);
+      await markBackfill(total, done, pending().length ? 'stopped' : 'done', pending().length ? lastReason : null, generation);
     } catch {
       const { total = 0, done = 0 } = diagnostics.summary ?? {};
       await markBackfill(total, done, 'error', 'service_unavailable', generation);
@@ -722,15 +762,19 @@ export function apply(ctx, rawConfig) {
     return base;
   }
 
-  async function markBackfill(total, done, state, reason = null, generation = archiveGeneration) {
-    const progress = { total, done, state, reason, at: Date.now() };
+  async function markBackfill(total, done, state, reason = null, generation = archiveGeneration, details = {}) {
+    let progress;
     const saved = await persist(base => {
       if (generation !== archiveGeneration) return null;
+      progress = { ...(diagnostics.summary ?? base.manifest.summary_backfill), ...details, total, done, state, reason, at: Date.now() };
+      if (reason) progress.lastReason = reason;
+      if (reason === 'service_unavailable') progress.failures = (progress.failures ?? 0) + 1;
       base.manifest.summary_backfill = progress;
       return base;
     });
     if (generation !== archiveGeneration) return false;
-    diagnostics.summary = saved ? progress : { total, done, state: 'error', reason: 'write_failed' };
+    diagnostics.summary = saved ? progress : { ...progress, total, done, state: 'error', reason: 'write_failed', lastReason: 'write_failed', failures: (progress?.failures ?? diagnostics.summary?.failures ?? 0) + 1 };
+    backfillPaused = (diagnostics.summary.failures ?? 0) >= 3;
     return saved;
   }
 
@@ -761,6 +805,10 @@ export function apply(ctx, rawConfig) {
       } else {
         archive = readWritableArchive(files);
       }
+
+      diagnostics.tasks = structuredClone(archive.manifest.model_stats ?? {});
+      diagnostics.summary = structuredClone(archive.manifest.summary_backfill ?? null);
+      backfillPaused = (diagnostics.summary?.failures ?? 0) >= 3;
 
       // 老化 + 重建索引
       archive = decayArchive(archive, { now: Date.now() }).archive;
@@ -952,7 +1000,7 @@ export function apply(ctx, rawConfig) {
         if (merged === null) return null; // 已失效的后台任务，不写盘也不计为失败
         merged.manifest.updated_at = Date.now();
         merged.manifest.diary_count = merged.diary.length;
-        merged.manifest.model_stats = diagnostics.tasks;
+        merged.manifest.model_stats = resetReview ? structuredClone(merged.manifest.model_stats ?? {}) : diagnostics.tasks;
         const output = archiveToFiles(merged);
         const reviewDir = path.join(archiveDirectory, 'review');
         if (existsSync(reviewDir)) {
@@ -964,6 +1012,11 @@ export function apply(ctx, rawConfig) {
         await writeArchiveDir(archiveDirectory, output, files);
         if (output.some(f => f.name === 'review/progress.json')) await refreshReviews();
         archive = merged;
+        if (resetReview) {
+          diagnostics.tasks = structuredClone(archive.manifest.model_stats);
+          diagnostics.summary = structuredClone(archive.manifest.summary_backfill ?? null);
+          backfillPaused = (diagnostics.summary?.failures ?? 0) >= 3;
+        }
         personaBaseline = archive.persona;
         loadedIds = new Set(archive.diary.map(e => e.id));
         index = buildIndex(archive.diary);
@@ -1602,8 +1655,13 @@ export function apply(ctx, rawConfig) {
       // 就算等两分钟也等不到 —— 实测 manifest 里停在 state:"starting"。
       //
       // 而这里（turn-stopping）llm 一定是活的：固化本来就跑在这条路上。
-      // 所以：**等第一次有人说话，才去补。** 不 await，有闸，重复调没事。
-      void backfillSummaries(id);
+      // 等本轮记录队列结束后再补，新写入的条目也包含在内；只有这一个触发点。
+      const generation = archiveGeneration;
+      setImmediate(() => {
+        void drainPromise.then(() => {
+          if (generation === archiveGeneration && !abort.signal.aborted) return backfillSummaries(id);
+        });
+      });
 
       // ── 旧的「关键词闸门」拆了，换成一次极短的模型判断 ──
       //
@@ -1795,9 +1853,6 @@ export function apply(ctx, rawConfig) {
     if (!saved) return 'write_failed';
     if (applied.accepted && !applied.appended) s.diaryCount++;
 
-    // 刚写进去的条目也还没有 summary —— 顺手补一口。
-    // 不 await：补总结不该让这一轮变慢。有 running 闸，重复调不会打起来。
-    void backfillSummaries(sessionId);
     if (applied.appended) return 'appended';
     return applied.accepted ? 'saved' : 'not_accepted';
   }
@@ -1940,8 +1995,6 @@ export function apply(ctx, rawConfig) {
         if (mode === 'replace') {
           archiveGeneration += 1;
           discardRecordings();
-          backfillPaused = false;
-          diagnostics.summary = null;
           for (const s of sessionStates.values()) {
             s.diaryCount = 0;
             s.lastShownTurn = new Map();
@@ -1966,9 +2019,11 @@ export function apply(ctx, rawConfig) {
         const empty = createEmptyArchive(Date.now(), ensurePersonaStructure(readBundledDefaultPersona()));
         empty.manifest.deleted_ids = [...new Set([...base.manifest.deleted_ids, ...base.diary.map(e => e.id)])];
         return empty;
-      }, undefined, true);
+      }, () => {
+        archiveGeneration += 1;
+        discardRecordings();
+      }, true);
       if (!saved) return false;
-      discardRecordings();
       for (const s of sessionStates.values()) {
         s.diaryCount = 0;
         s.pendingRecall = [];

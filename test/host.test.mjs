@@ -2687,7 +2687,7 @@ for (const failure of ['stream_error', 'truncated', 'write_failed', 'timeout']) 
       const agent = h.makeAgent('summary-failure');
       h.emit('session/event', { id: agent.id }, userEvent('你好', 1));
       h.emit('agent/turn-stopping', { agent });
-      assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'error'));
+      assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'error', 8000));
       const { diary, diagnostics } = await svc.snapshot();
       assert.equal(diagnostics.summary.reason, failure);
       assert.equal(diagnostics.summary.done, 0);
@@ -2700,6 +2700,262 @@ for (const failure of ['stream_error', 'truncated', 'write_failed', 'timeout']) 
     }, { seed: makeSeed() });
   });
 }
+
+test('host: 摘要用独立的 2000 token 预算，截断缩批后完整补齐并保留原因', async t => {
+  const timer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => timer(fn, [1500, 2000].includes(ms) ? 1 : ms, ...args));
+  const seed = createEmptyArchive(NOW);
+  seed.diary = Array.from({ length: 5 }, (_, i) => normalizeDiaryEntry({ id: `d_budget_${i}`, text: `虚构日记${i}`, created_at: NOW + i }));
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    h.setJudgeReply('no');
+    const svc = h.provided.get('feiyuMemory');
+    const llm = h.ctx.get('llm');
+    const stream = llm.stream;
+    const batches = [];
+    llm.stream = async function* (opts) {
+      if (opts.purpose !== 'feiyu-notes-summary') return yield* stream(opts);
+      assert.equal(opts.maxTokens, 2000);
+      const ids = [...opts.messages[0].content[0].text.matchAll(/^(d_budget_\d+)$/gm)].map(m => m[1]);
+      batches.push(ids);
+      yield { type: 'text-delta', text: JSON.stringify({ items: ids.map(id => ({ id, summary: `摘要-${id}` })) }) };
+      yield { type: 'usage', usage: { inputTokens: 10, outputTokens: batches.length === 1 ? 2000 : 20 } };
+      yield { type: 'finish', reason: { kind: batches.length === 1 ? 'max-tokens' : 'stop' } };
+    };
+    const agent = h.makeAgent('summary-budget');
+    h.emit('session/event', { id: agent.id }, userEvent('你好', 1));
+    h.emit('agent/turn-stopping', { agent });
+    assert.equal(batches.length, 0);
+    assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'done'));
+    const snap = await svc.snapshot();
+    assert.deepEqual(batches.map(ids => ids.length), [5, 2, 2, 1]);
+    assert.ok(snap.diary.every(e => e.summary === `摘要-${e.id}`));
+    assert.equal(snap.diagnostics.summary.lastReason, 'truncated');
+    assert.equal(snap.diagnostics.tasks.summary.calls, 4);
+    assert.equal(snap.diagnostics.tasks.summary.succeeded, 3);
+    assert.equal(snap.diagnostics.tasks.summary.lastFailure, 'truncated');
+    const restarted = (await seededHarness(home)).provided.get('feiyuMemory');
+    const restored = await restarted.snapshot();
+    assert.deepEqual(restored.diagnostics.tasks, snap.diagnostics.tasks);
+    assert.deepEqual(restored.diagnostics.summary, snap.diagnostics.summary);
+  }, { seed });
+});
+
+for (const failure of ['invalid_json', 'stream_error']) test(`host: 摘要单篇 ${failure} 后有限跳过，后续条目仍补齐，下一轮及重启不再空转`, async t => {
+  const timer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => timer(fn, [1500, 2000].includes(ms) ? 1 : ms, ...args));
+  const now = Date.now;
+  let offset = 0;
+  t.mock.method(Date, 'now', () => now() + offset);
+  const seed = createEmptyArchive(NOW);
+  seed.diary = ['d_bad', 'd_good'].map((id, i) => normalizeDiaryEntry({ id, text: `虚构正文${i}`, created_at: NOW + i }));
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    h.setJudgeReply('no');
+    const svc = h.provided.get('feiyuMemory');
+    const llm = h.ctx.get('llm');
+    const stream = llm.stream;
+    const batches = [];
+    llm.stream = async function* (opts) {
+      if (opts.purpose !== 'feiyu-notes-summary') return yield* stream(opts);
+      const body = opts.messages[0].content[0].text;
+      const ids = [...body.matchAll(/^(d_bad|d_good)$/gm)].map(m => m[1]);
+      batches.push(ids);
+      if (ids.includes('d_bad') && failure === 'stream_error') throw new Error('虚构单篇异常');
+      if (ids.includes('d_bad')) yield { type: 'text-delta', text: 'invalid JSON' };
+      else yield { type: 'text-delta', text: '{"items":[{"id":"d_good","summary":"有效摘要"}]}' };
+      yield { type: 'finish', reason: 'stop' };
+    };
+    const agent = h.makeAgent('summary-skip');
+    const chat = seq => {
+      h.emit('session/event', { id: agent.id }, userEvent('你好', seq));
+      h.emit('agent/turn-stopping', { agent });
+    };
+    chat(1);
+    assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'stopped'));
+    const snap = await svc.snapshot();
+    assert.deepEqual(batches, [['d_bad', 'd_good'], ['d_bad'], ['d_bad'], ['d_good']]);
+    assert.ok(!snap.diary.find(e => e.id === 'd_bad').summary);
+    assert.equal(snap.diary.find(e => e.id === 'd_good').summary, '有效摘要');
+    assert.equal(snap.diagnostics.summary.reason, failure);
+    assert.deepEqual(snap.diagnostics.summary.failed, [{ ...entryRef(seed.diary[0]), attempts: 2, reason: failure }]);
+    chat(2);
+    assert.ok(await waitFor(() => h.getJudgeCalls() === 2));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(batches.length, 4);
+    const restarted = await seededHarness(home);
+    restarted.setJudgeReply('no');
+    const nextAgent = restarted.makeAgent('summary-skip-restart');
+    restarted.emit('session/event', { id: nextAgent.id }, userEvent('你好', 1));
+    restarted.emit('agent/turn-stopping', { agent: nextAgent });
+    await restarted.provided.get('feiyuMemory').snapshot();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(restarted.getSummaryCalls(), 0);
+    offset = 3600001;
+    restarted.emit('session/event', { id: nextAgent.id }, userEvent('一小时后再来', 2));
+    restarted.emit('agent/turn-stopping', { agent: nextAgent });
+    await restarted.provided.get('feiyuMemory').snapshot();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(restarted.getSummaryCalls(), 0);
+  }, { seed });
+});
+
+test('host: 摘要超时跨任务累计三次后冷却，即时重启仍限流，一小时后真人轮可恢复', async t => {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => timeout(ms === 60000 ? 10 : ms));
+  const now = Date.now;
+  let offset = 0;
+  t.mock.method(Date, 'now', () => now() + offset);
+  const seed = createEmptyArchive(NOW);
+  seed.diary = [normalizeDiaryEntry({ id: 'd_failure', text: '虚构正文', created_at: NOW })];
+  seed.manifest.last_decay_at = NOW - 3600000;
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    h.setJudgeReply('no');
+    const svc = h.provided.get('feiyuMemory');
+    const llm = h.ctx.get('llm');
+    const stream = llm.stream;
+    let calls = 0;
+    llm.stream = async function* (opts) {
+      if (opts.purpose !== 'feiyu-notes-summary') return yield* stream(opts);
+      calls++;
+      await new Promise(() => {});
+    };
+    const agent = h.makeAgent('summary-repeat-errors');
+    for (let seq = 1; seq <= 3; seq++) {
+      h.emit('session/event', { id: agent.id }, userEvent('你好', seq));
+      h.emit('agent/turn-stopping', { agent });
+      assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.failures === seq));
+      assert.equal(calls, seq);
+    }
+    h.emit('session/event', { id: agent.id }, userEvent('再见', 4));
+    h.emit('agent/turn-stopping', { agent });
+    assert.ok(await waitFor(() => h.getJudgeCalls() === 4));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 3);
+    const restarted = await seededHarness(home);
+    restarted.setJudgeReply('no');
+    const nextSvc = restarted.provided.get('feiyuMemory');
+    const restored = await nextSvc.snapshot();
+    assert.equal(restored.diagnostics.summary.failures, 3);
+    assert.equal(restored.diagnostics.summary.reason, 'timeout');
+    assert.equal(restored.diagnostics.tasks.summary.calls, 3);
+    const nextAgent = restarted.makeAgent('summary-paused-restart');
+    restarted.emit('session/event', { id: nextAgent.id }, userEvent('你好', 1));
+    restarted.emit('agent/turn-stopping', { agent: nextAgent });
+    assert.ok(await waitFor(() => restarted.getJudgeCalls() === 1));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(restarted.getSummaryCalls(), 0);
+    const manifest = JSON.parse(await readFile(path.join(dataDirFor(home), 'manifest.json'), 'utf8'));
+    assert.equal(manifest.last_decay_at, seed.manifest.last_decay_at);
+    assert.equal(manifest.model_stats.summary.calls, 3);
+    offset = 3600001;
+    restarted.emit('session/event', { id: nextAgent.id }, userEvent('过了一小时再聊', 2));
+    restarted.emit('agent/turn-stopping', { agent: nextAgent });
+    assert.ok(await waitFor(async () => (await nextSvc.snapshot()).diagnostics.summary?.state === 'done'));
+    const recovered = await nextSvc.snapshot();
+    assert.equal(restarted.getSummaryCalls(), 1);
+    assert.equal(recovered.diary[0].summary, '索引-d_failure');
+    assert.equal(recovered.diagnostics.summary.failures, 0);
+    assert.equal(recovered.diagnostics.summary.lastReason, 'timeout');
+    assert.equal(recovered.diagnostics.tasks.summary.calls, 4);
+    assert.deepEqual(recovered.diagnostics.summary.failed, []);
+  }, { seed });
+});
+
+test('host: 摘要替换导入恢复包内诊断和统计，焚毁后清空诊断', async () => {
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const svc = h.provided.get('feiyuMemory');
+    const incoming = createEmptyArchive(NOW);
+    incoming.diary = [normalizeDiaryEntry({ id: 'd_import_failure', text: '虚构正文', created_at: NOW })];
+    incoming.manifest.summary_backfill = { total: 1, done: 0, state: 'error', reason: 'no_items', failures: 3, batchSize: 1, lastReason: 'no_items', failed: [], at: NOW };
+    incoming.manifest.model_stats = { summary: { calls: 7, succeeded: 4, successRate: 4 / 7, elapsedMs: 70, inputTokens: 700, outputTokens: 100, cacheReadTokens: null, lastReason: 'no_items' } };
+    incoming.manifest.last_decay_at = NOW - 3600000;
+    const file = path.join(home, 'summary-state.dshpack');
+    await writeFile(file, packArchive(incoming));
+    await svc.importPack(file, 'replace');
+    const snap = await svc.snapshot();
+    assert.deepEqual(snap.diagnostics.tasks, incoming.manifest.model_stats);
+    assert.deepEqual(snap.diagnostics.summary, incoming.manifest.summary_backfill);
+    const manifest = JSON.parse(await readFile(path.join(dataDirFor(home), 'manifest.json'), 'utf8'));
+    assert.deepEqual(manifest.model_stats, incoming.manifest.model_stats);
+    assert.deepEqual(manifest.summary_backfill, incoming.manifest.summary_backfill);
+    assert.equal(manifest.last_decay_at, incoming.manifest.last_decay_at);
+    const restarted = (await seededHarness(home)).provided.get('feiyuMemory');
+    assert.deepEqual((await restarted.snapshot()).diagnostics.tasks, snap.diagnostics.tasks);
+    assert.equal(await svc.burn(), true);
+    const burned = await svc.snapshot();
+    assert.deepEqual(burned.diagnostics.tasks, {});
+    assert.equal(burned.diagnostics.summary, null);
+    assert.deepEqual(JSON.parse(await readFile(path.join(dataDirFor(home), 'manifest.json'), 'utf8')).model_stats, {});
+  }, { seed: makeSeed() });
+});
+
+test('host: 摘要焚毁时在途旧任务不恢复原诊断或统计', async () => {
+  const seed = createEmptyArchive(NOW);
+  seed.diary = [normalizeDiaryEntry({ id: 'd_burn_summary', text: '虚构正文', created_at: NOW })];
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    h.setJudgeReply('no');
+    const svc = h.provided.get('feiyuMemory');
+    const llm = h.ctx.get('llm');
+    const stream = llm.stream;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let started;
+    const pending = new Promise(resolve => { started = resolve; });
+    let finished;
+    const done = new Promise(resolve => { finished = resolve; });
+    llm.stream = async function* (opts) {
+      if (opts.purpose !== 'feiyu-notes-summary') return yield* stream(opts);
+      started();
+      try {
+        await gate;
+        yield { type: 'text-delta', text: '{"items":[{"id":"d_burn_summary","summary":"旧任务的摘要"}]}' };
+        yield { type: 'finish', reason: 'stop' };
+      } finally { finished(); }
+    };
+    const agent = h.makeAgent('summary-burn-inflight');
+    h.emit('session/event', { id: agent.id }, userEvent('你好', 1));
+    h.emit('agent/turn-stopping', { agent });
+    await pending;
+    try { assert.equal(await svc.burn(), true); }
+    finally { release(); }
+    await done;
+    await new Promise(resolve => setImmediate(resolve));
+    const snap = await svc.snapshot();
+    assert.deepEqual(snap.diary, []);
+    assert.equal(snap.diagnostics.summary, null);
+    assert.deepEqual(snap.diagnostics.tasks, {});
+    const manifest = JSON.parse(await readFile(path.join(dataDirFor(home), 'manifest.json'), 'utf8'));
+    assert.equal(manifest.summary_backfill, undefined);
+    assert.deepEqual(manifest.model_stats, {});
+  }, { seed });
+});
+
+test('host: 摘要恢复中断时的缩批状态，从未完成条目继续', async () => {
+  const seed = makeSeed();
+  seed.diary[0].summary = '已完成的摘要';
+  seed.manifest.summary_backfill = { total: 2, done: 1, state: 'running', reason: 'truncated', failures: 0, batchSize: 1, failed: [], lastReason: 'truncated', at: NOW };
+  seed.manifest.model_stats = { summary: { calls: 4, succeeded: 3, successRate: 0.75, elapsedMs: 40, inputTokens: 100, outputTokens: 200, cacheReadTokens: null, lastReason: 'truncated' } };
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    h.setJudgeReply('no');
+    const svc = h.provided.get('feiyuMemory');
+    assert.deepEqual((await svc.snapshot()).diagnostics.summary, seed.manifest.summary_backfill);
+    const agent = h.makeAgent('summary-resume');
+    h.emit('session/event', { id: agent.id }, userEvent('你好', 1));
+    h.emit('agent/turn-stopping', { agent });
+    assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'done'));
+    const snap = await svc.snapshot();
+    assert.equal(h.getSummaryCalls(), 1);
+    assert.equal(snap.diary.find(e => e.id === seed.diary[0].id).summary, '已完成的摘要');
+    assert.equal(snap.diary.find(e => e.id === seed.diary[1].id).summary, `索引-${seed.diary[1].id}`);
+    assert.equal(snap.diagnostics.tasks.summary.calls, 5);
+    assert.equal(snap.diagnostics.summary.lastReason, 'truncated');
+  }, { seed });
+});
 
 test('panel: 三个接口都注册上了', async () => {
   await withHome(async (home) => {

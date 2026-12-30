@@ -282,6 +282,14 @@ export function archiveFromFiles(entries, options = {}) {
         updated_at: Number(manifest.updated_at) || now,
         last_seen_at: Number(manifest.last_seen_at) || 0,
         session_count: Number(manifest.session_count) || 0,
+        ...(Number.isFinite(manifest.last_decay_at) && manifest.last_decay_at >= 0
+          ? { last_decay_at: manifest.last_decay_at } : {}),
+        ...(manifest.summary_backfill && typeof manifest.summary_backfill === 'object' && !Array.isArray(manifest.summary_backfill)
+          ? { summary_backfill: structuredClone(manifest.summary_backfill) } : {}),
+        ...(manifest.model_stats && typeof manifest.model_stats === 'object' && !Array.isArray(manifest.model_stats)
+          ? { model_stats: structuredClone(manifest.model_stats) } : {}),
+        ...(manifest.pick_stats && typeof manifest.pick_stats === 'object' && !Array.isArray(manifest.pick_stats)
+          ? { pick_stats: structuredClone(manifest.pick_stats) } : {}),
         diary_count: visible.length,
         generator: typeof manifest.generator === 'string' ? manifest.generator : 'feiyu-notes',
         // 墓碑必须活过一轮读写 —— 它靠的就是"删过的永不再来"。
