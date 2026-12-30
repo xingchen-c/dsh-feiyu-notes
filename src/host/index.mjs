@@ -32,6 +32,7 @@ import {
   cleanReflections,
   ensurePersonaStructure,
   DIARY_DIR,
+  ESSAY_FILE,
   PERSONA_FILE,
   normalizeDiaryEntry,
   entryRef,
@@ -41,6 +42,7 @@ import {
 import { SUPPRESS_RE } from '../core/gate.mjs';
 import { panelReviews, readRecollections, reconcileReview, registerReview, reviewCommand } from './review.mjs';
 import { due, recalledThought } from './revisit.mjs';
+import { publicEssays, registerEssay } from './essay.mjs';
 import { buildIndex, searchScores, topHitScores, recallWithLinks, sceneExperiences, selectRecallPool, queryHasSubstance, looksLikeWork, parseTimeHint, DEFAULT_RECALL_OPTIONS } from '../core/recall.mjs';
 import { overlap } from '../core/keywords.mjs';
 import { scrub } from '../core/privacy.mjs';
@@ -262,7 +264,7 @@ async function readArchiveDir(dir) {
     }
   }
 
-  for (const base of ['manifest.json', 'persona.md', 'relationship.json', 'lexicon.json']) {
+  for (const base of ['manifest.json', 'persona.md', 'relationship.json', 'lexicon.json', ESSAY_FILE]) {
     await readOne(base);
   }
 
@@ -293,7 +295,7 @@ async function writeArchiveDir(dir, files, previous = new Map()) {
     // 只移除读取时已知、现在为空的月份，不碰并发新增的文件。
     const wanted = new Set(files.map(f => f.name));
     for (const name of previous.keys()) {
-      if (name.startsWith(`${DIARY_DIR}/`) && !wanted.has(name)) {
+      if ((name.startsWith(`${DIARY_DIR}/`) || name === ESSAY_FILE) && !wanted.has(name)) {
         await rm(path.join(dir, name), { force: true });
         changed.push(name);
       }
@@ -1376,6 +1378,7 @@ export function apply(ctx, rawConfig) {
 
       if (event?.type === 'turn/start') {
         closeWake(s);
+        s.essayTurn = {};
         s.hasUserInput = false;
         s.review = null;
         s.wakeTurn = event.data?.turn ?? null;
@@ -1383,6 +1386,8 @@ export function apply(ctx, rawConfig) {
       if (event?.type === 'step/start') s.wakeTurn = null;
       if (event?.type === 'turn/end') {
         closeWake(s);
+        if (s.essayTurn?.private) s.suppressed = true;
+        s.essayTurn = null;
         s.review = null;
       }
       if (event?.type === 'user/message') {
@@ -1410,11 +1415,13 @@ export function apply(ctx, rawConfig) {
         const suppressed = s.suppressed || SUPPRESS_RE.test(text);
         s.review = first && !suppressed ? command : null;
         if (suppressed || command) {
+          s.essayTurn = null;
           s.suppressed = true;
           s.lastUserText = '';
           s.turnMessages = [];
           return;
         }
+        if (first) s.essayTurn ??= {};
         s.lastUserText = text;
         s.turnMessages.push({ role: 'user', text });
         if (s.turnMessages.length > 12) s.turnMessages.shift();
@@ -1640,6 +1647,9 @@ export function apply(ctx, rawConfig) {
 
       const s = stateOf(id);
       closeWake(s);
+      // 翻过私密原稿的回合不再经由助手回复进入后续固化。
+      if (s.essayTurn?.private) s.suppressed = true;
+      s.essayTurn = null;
       if (!s.hasUserInput) return;
       s.hasUserInput = false;
       s.review = null;
@@ -1869,6 +1879,7 @@ export function apply(ctx, rawConfig) {
     for (const [id, s] of sessionStates) {
       if (matches(id)) {
         s.hasUserInput = false;
+        s.essayTurn = null;
         closeWake(s);
         s.review = null;
         s.lastUserText = '';
@@ -1895,11 +1906,16 @@ export function apply(ctx, rawConfig) {
   async function forgetEntry(id) {
     await loadPromise;
     if (typeof id !== 'string' || id === '') return false;
-    const entry = archive.diary.find(e => e.id === id);
+    const entry = archive.diary.find(e => e.id === id) ?? archive.essays.find(e => !e.hidden && e.id === id);
     if (!entry) return false;
     const generation = archiveGeneration;
     const saved = await persist(base => {
-      if (generation !== archiveGeneration || !base.diary.some(e => e.id === id)) return null;
+      if (generation !== archiveGeneration) return null;
+      if (base.essays.some(e => !e.hidden && e.id === id)) {
+        base.essays = base.essays.filter(e => e.id !== id);
+        return base;
+      }
+      if (!base.diary.some(e => e.id === id)) return null;
       return withoutEntry(base, id);
     }, () => {
       if (entry.session) discardRecordings(entry.session);
@@ -1985,7 +2001,12 @@ export function apply(ctx, rawConfig) {
       if (!ok || warnings.length) throw new Error('档案无法完整读取，未导入');
       if (mode !== 'merge' && mode !== 'replace') throw new Error('导入方式无效');
       const saved = await persist(base => {
-        if (mode === 'replace') return incoming;
+        // 隐藏随笔不随包走，不能因拿公开导出包还原而把它们抹掉。
+        if (mode === 'replace') {
+          const local = base.essays.filter(e => e.hidden);
+          const ids = new Set(local.map(e => e.id));
+          return { ...incoming, essays: [...local, ...incoming.essays.filter(e => !ids.has(e.id))] };
+        }
         // 合并仅恢复包中实际存在的条目，不用外部墓碑删除本地日记。
         const incomingIds = new Set(incoming.diary.map(e => e.id));
         const merged = mergeArchives(base, incoming, { warnings });
@@ -2165,7 +2186,7 @@ export function apply(ctx, rawConfig) {
 
   async function panelState() {
     await writeChain;
-    const entries = archive.diary;
+    const entries = [...archive.diary, ...publicEssays(archive.essays)].sort((a, b) => a.created_at - b.created_at);
     const rel = archive.relationship ?? {};
     const since = archive.manifest?.created_at;
     // 短笺和回望各自可用；任一文件读坏都不能挡住日记，也不向客户端回传异常路径。
@@ -2180,7 +2201,7 @@ export function apply(ctx, rawConfig) {
       if (err.code !== 'ENOENT') extra.handNotesError = true;
     }
     try {
-      extra.reviews = await panelReviews(archiveDirectory, entries);
+      extra.reviews = await panelReviews(archiveDirectory, archive.diary);
     } catch {
       extra.reviewsError = true;
     }
@@ -2200,6 +2221,7 @@ export function apply(ctx, rawConfig) {
           quote: e.cue?.quote,
           link: e.link && { id: e.link.id, type: e.link.type },
           kind: e?.kind ?? 'chat',
+          ...(e.versions ? { versions: e.versions } : {}),
           tags: e?.tags ?? [],
           created_at: e?.created_at ?? 0,
           salience: e?.salience ?? 0,
@@ -2262,7 +2284,8 @@ export function apply(ctx, rawConfig) {
             }
             try {
               const removed = await forgetEntry(body?.id);
-              return panelReply(res, 200, { ok: true, removed, count: archive.diary.length });
+              const count = archive.diary.length + archive.essays.filter(e => !e.hidden).length;
+              return panelReply(res, 200, { ok: true, removed, count });
             } catch {
               return panelReply(res, 500, { ok: false, error: FORGET_WRITE_ERROR });
             }
@@ -2407,6 +2430,17 @@ export function apply(ctx, rawConfig) {
   }
 
   ctx.inject(['tools'], (scope) => {
+    registerEssay(scope, {
+      authorize: id => sessionStates.get(id)?.essayTurn,
+      async read() {
+        await loadPromise;
+        await writeChain;
+        if (!ready) throw new Error('档案未就绪');
+        return archive.essays;
+      },
+      save: persist,
+      privacy: () => ({ nickname: archive.relationship.nickname, thirdParty: config.thirdPartyRedaction, amountThreshold: config.amountThreshold }),
+    });
     registerReview(scope, {
       dir: archiveDirectory,
       publish: publishReviews,

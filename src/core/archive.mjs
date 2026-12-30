@@ -17,6 +17,7 @@ export const PERSONA_FILE = 'persona.md';
 export const RELATIONSHIP_FILE = 'relationship.json';
 export const LEXICON_FILE = 'lexicon.json';
 export const DIARY_DIR = 'diary';
+export const ESSAY_FILE = 'essays.jsonl';
 
 /** 人格锚点的分界注释 —— 锚点块永不被自动改写 */
 export const ANCHOR_BEGIN = '<!-- feiyu:anchor:begin -->';
@@ -59,6 +60,7 @@ export const LEARNED_HEADING = '## 我后来想明白的';
  * @property {object} relationship
  * @property {object} lexicon
  * @property {DiaryEntry[]} diary
+ * @property {Array<object>} essays 自主随笔按篇保存原稿和追加的版本，不进入对话日记索引。
  */
 
 /* ───────────────────────── 默认值 ───────────────────────── */
@@ -98,6 +100,7 @@ export function createEmptyArchive(now = Date.now(), persona = '') {
     },
     lexicon: { items: /** @type {Array<object>} */ ([]) },
     diary: /** @type {DiaryEntry[]} */ ([]),
+    essays: [],
   };
 }
 
@@ -157,6 +160,9 @@ export function archiveToFiles(archive) {
   files.push({ name: RELATIONSHIP_FILE, data: JSON.stringify(archive.relationship, null, 2) + '\n' });
   files.push({ name: LEXICON_FILE, data: JSON.stringify(archive.lexicon, null, 2) + '\n' });
 
+  if (archive.essays?.length) {
+    files.push({ name: ESSAY_FILE, data: archive.essays.map(e => JSON.stringify(e)).join('\n') + '\n' });
+  }
   const byMonth = new Map();
   for (const entry of archive.diary) {
     const month = (entry.date ?? '').slice(0, 7) || 'unknown';
@@ -226,6 +232,24 @@ export function archiveFromFiles(entries, options = {}) {
   const lexicon = readJson(byName, LEXICON_FILE, warnings, { items: [] });
 
   /** @type {DiaryEntry[]} */
+  const essays = [];
+  const essayIds = new Set();
+  for (const line of (byName.get(ESSAY_FILE) ?? '').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const e = JSON.parse(line);
+      if (typeof e.id !== 'string' || !e.id.startsWith('essay_') || essayIds.has(e.id) ||
+          typeof e.hidden !== 'boolean' || typeof e.date !== 'string' ||
+          !Array.isArray(e.versions) || !e.versions.length || !e.versions.every((v, i) =>
+            Number.isFinite(v.at) && typeof v.text === 'string' && v.text.trim() &&
+            (i === 0 ? v.action === '写下' : ['续写', '修订'].includes(v.action)))) throw new Error();
+      essays.push(e);
+      essayIds.add(e.id);
+    } catch {
+      warnings.push('随笔格式不完整，不能覆盖原档案');
+      break;
+    }
+  }
   const diary = [];
   let dropped = 0;
   for (const [name, text] of byName) {
@@ -299,6 +323,7 @@ export function archiveFromFiles(entries, options = {}) {
           : [],
       },
       persona: ensurePersonaStructure(persona),
+      essays: essays.filter(e => !tombstones.has(e.id)),
       relationship: cleaned.relationship,
       lexicon: { items: Array.isArray(lexicon.items) ? lexicon.items : [] },
       diary: cleaned.diary,
@@ -522,7 +547,8 @@ function clamp01(v, fallback) {
  * @returns {Uint8Array}
  */
 export function packArchive(archive, options = {}) {
-  return zipSync(archiveToFiles(archive), { compress: options.compress !== false, date: options.date });
+  const visible = { ...archive, essays: archive.essays?.filter(e => !e.hidden) };
+  return zipSync(archiveToFiles(visible), { compress: options.compress !== false, date: options.date });
 }
 
 /**
@@ -654,6 +680,18 @@ export function mergeArchives(base, incoming, options = {}) {
     ...(incoming.manifest?.deleted_ids ?? []),
   ]);
 
+  // 随笔只在写队列内变更。常规落盘以刚读到的磁盘版本为准；合并导入只接受同源续篇。
+  const essays = new Map((baseline === null ? base.essays : incoming.essays)?.map(e => [e.id, e]));
+  if (baseline === null) {
+    for (const e of incoming.essays ?? []) {
+      const old = essays.get(e.id);
+      if (!old) essays.set(e.id, e);
+      else if (old.hidden !== e.hidden || !old.versions.every((v, i) =>
+        i >= e.versions.length || JSON.stringify(v) === JSON.stringify(e.versions[i]))) {
+        options.warnings?.push('随笔版本冲突，已保留本地原稿');
+      } else if (e.versions.length > old.versions.length) essays.set(e.id, e);
+    }
+  }
   const memoryIds = new Set(base.diary.map((e) => e.id));
   const diskIds = new Set(incoming.diary.map((e) => e.id));
   const bodies = new Map();
@@ -751,6 +789,7 @@ export function mergeArchives(base, incoming, options = {}) {
       deleted_ids: [...tombstones],
     },
     persona: base.persona,
+    essays: [...essays.values()].filter(e => !tombstones.has(e.id)),
     relationship: cleaned.relationship,
     lexicon: { items },
     diary: cleaned.diary,

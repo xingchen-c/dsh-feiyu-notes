@@ -456,7 +456,7 @@ test('client reading: 三种阅读分类来自真实状态，标题从正文提�
   assert.match(ui.text(), /不含手写手记和回望草稿/);
 });
 
-test('client reading: 日记筛选包含所有非 note 类型，随手记只包含 note', async () => {
+test('client reading: 日记筛选包含普通日记类型，随手记只包含 note', async () => {
   const payload = readingPayload();
   payload.diary.push(...['chat', 'disclosure', 'grievance'].map((kind) => ({
     id: kind, kind, date: '2026-01-06', keywords: [], text: `虚构的 ${kind} 记录。`,
@@ -469,6 +469,162 @@ test('client reading: 日记筛选包含所有非 note 类型，随手记只包�
   assert.match(ui.reading(), /历史随手记，保留原文/);
   ui.click('data-type', 'all');
   assert.equal(ui.entries().length, 6);
+});
+
+function essayPayload() {
+  const payload = readingPayload();
+  const at = new Date('2026-01-16T08:00:00+08:00').getTime();
+  payload.diary.unshift({
+    id: 'e1', date: '2026-01-16', kind: 'essay', created_at: at,
+    text: '修订后的河堤有一排树。\n\n修订后又补上了晚风。', keywords: ['散步'], tags: [],
+    versions: [
+      { action: '写下', at, text: '最早记下河堤的风。' },
+      { action: '续写', at: at + 60000, text: '第一次追加的是脚步声。' },
+      { action: '修订', at: at + 120000, text: '修订后的河堤有一排树。' },
+      { action: '续写', at: at + 180000, text: '修订后又补上了晚风。' },
+    ],
+  });
+  payload.count = payload.diary.length;
+  return payload;
+}
+
+test('client essay: 随笔独立标识与筛选，搜索和日期沿用日记页，历史随手记不混入', async () => {
+  const ui = await mountReader(essayPayload());
+  assert.deepEqual(ui.entries(), ['e1', 'd2', 'n1', 'd1']);
+  assert.match(textOf(ui.select('data-entry', 'e1')), /水底/);
+  assert.doesNotMatch(textOf(ui.select('data-entry', 'e1')), /随手记/);
+  assert.match(ui.reading(), /日记 \/ 水底/);
+  assert.match(ui.reading(), /随笔最新全文/);
+  ui.click('data-type', 'diary');
+  assert.deepEqual(ui.entries(), ['d2', 'd1']);
+  ui.click('data-type', 'note');
+  assert.deepEqual(ui.entries(), ['n1']);
+  assert.equal(ui.select('data-action', 'latest-essay'), undefined);
+  ui.click('data-type', 'essay');
+  assert.deepEqual(ui.entries(), ['e1']);
+  ui.input('search', '晚风');
+  assert.deepEqual(ui.entries(), ['e1'], '搜索最新完整正文中的续写');
+  ui.input('search', '散步');
+  assert.deepEqual(ui.entries(), ['e1'], '复用关键词搜索');
+  ui.input('from', '2026-01-16');
+  ui.input('to', '2026-01-16');
+  assert.deepEqual(ui.entries(), ['e1'], '随笔日期边界包含当天');
+  ui.input('to', '2026-01-15');
+  assert.deepEqual(ui.entries(), []);
+  ui.click('data-action', 'reset-filters');
+  assert.deepEqual(ui.entries(), ['e1', 'd2', 'n1', 'd1']);
+});
+
+test('client essay: 默认最新全文，写下、续写和修订历史均按当次输入原样阅读', async () => {
+  const payload = essayPayload();
+  const ui = await mountReader(payload);
+  const body = () => textOf(ui.select('className', 'fy-body-copy'));
+  assert.match(body(), /修订后的河堤有一排树/);
+  assert.match(body(), /修订后又补上了晚风/);
+  assert.doesNotMatch(body(), /最早记下|第一次追加/);
+  assert.equal(ui.all('data-essay-version').length, 4, '历史包含首篇和每次后续输入');
+  assert.match(ui.reading(), new RegExp(new Date(payload.diary[0].versions[0].at).toLocaleString('zh-CN', { hour12: false })));
+  ui.click('data-essay-version', 0);
+  assert.equal(body(), '最早记下河堤的风。');
+  assert.match(ui.reading(), /写下原文 · 第 1 次记录/);
+  assert.equal(ui.select('data-essay-version', 0).props['aria-pressed'], true);
+  let focused = false;
+  ui.select('data-essay-version', 0).props.ref({ focus: () => { focused = true; } });
+  assert.equal(focused, true, '切换历史后焦点落在所读原文的控件上');
+  ui.click('data-essay-version', 1);
+  assert.equal(body(), '第一次追加的是脚步声。');
+  assert.match(ui.reading(), /当次续写的原文，只包含追加部分/);
+  ui.click('data-essay-version', 2);
+  assert.equal(body(), '修订后的河堤有一排树。');
+  assert.match(ui.reading(), /当次修订的原文/);
+  ui.click('data-essay-version', 3);
+  assert.equal(body(), '修订后又补上了晚风。', '最新一次续写的输入也不冒充完整正文');
+  assert.equal(textOf(ui.select('data-entry', 'e1')).includes('修订后的河堤有一排树'), true, '列表始终保留最新全文');
+  ui.click('data-action', 'latest-essay');
+  assert.match(body(), /修订后的河堤有一排树/);
+  assert.match(body(), /修订后又补上了晚风/);
+  assert.equal(ui.select('data-action', 'latest-essay').props['aria-pressed'], true);
+  assert.equal(ui.all('data-essay-version').some((node) => node.props['aria-pressed']), false);
+  assert.doesNotMatch(ui.reading(), /当次续写的原文/);
+  ui.click('data-essay-version', 0);
+  ui.click('data-entry', 'd2');
+  ui.click('data-entry', 'e1');
+  assert.match(body(), /修订后又补上了晚风/, '重新打开随笔回到最新全文');
+  assert.equal(ui.requests.length, 1, '历史阅读不发额外请求');
+});
+
+test('client essay: 只有首篇也能读原文，历史切换复用阅读滚动与窄屏返回', async () => {
+  const payload = essayPayload();
+  payload.diary[0].versions = payload.diary[0].versions.slice(0, 1);
+  payload.diary[0].text = payload.diary[0].versions[0].text;
+  const ui = await mountReader(payload);
+  ui.click('data-entry', 'e1');
+  assert.equal(ui.all('data-essay-version').length, 1);
+  const body = { clientHeight: 400, scrollTop: 0 };
+  ui.select('data-scroll', 'reading').props.ref(body);
+  body.scrollTop = 300;
+  ui.click('data-essay-version', 0);
+  ui.select('data-scroll', 'reading').props.ref(body);
+  assert.equal(body.scrollTop, 0);
+  assert.equal(ui.select('data-detail', true).props.className, 'fy-shell fy-detail');
+  ui.click('data-action', 'back-list');
+  assert.ok(ui.select('data-detail', false));
+  assert.equal(ui.select('data-entry', 'e1').props['aria-current'], 'true');
+});
+
+test('client essay: 刷新收短历史或删除随笔后不保留越界正文和幽灵选择', async () => {
+  const payload = essayPayload();
+  const ui = await mountReader(payload);
+  ui.click('data-essay-version', 3);
+  payload.diary[0].versions = payload.diary[0].versions.slice(0, 2);
+  payload.diary[0].text = '最早记下河堤的风。\n\n第一次追加的是脚步声。';
+  ui.click('data-action', 'refresh');
+  await ui.settle();
+  assert.equal(ui.select('data-essay-version', 1).props['aria-pressed'], true);
+  assert.equal(textOf(ui.select('className', 'fy-body-copy')), '第一次追加的是脚步声。');
+  payload.diary.shift();
+  ui.click('data-action', 'refresh');
+  await ui.settle();
+  assert.match(ui.reading(), /后来那盏灯又亮了/);
+  assert.equal(ui.select('data-entry', 'e1'), undefined);
+  assert.equal(ui.select('data-action', 'latest-essay'), undefined);
+});
+
+test('client essay: 读历史时仍二次确认删除整篇随笔，导出沿用档案接口', async () => {
+  let payload = essayPayload();
+  const ui = await mountReader(payload, async (url) => {
+    if (url.endsWith('/forget')) {
+      payload = { ...payload, diary: payload.diary.filter((row) => row.id !== 'e1') };
+      return { ok: true, status: 200, json: async () => ({ ok: true, removed: true }) };
+    }
+    return { ok: true, status: 200, json: async () => payload };
+  });
+  ui.click('data-essay-version', 0);
+  ui.click('data-action', 'forget');
+  assert.equal(ui.requests.length, 1);
+  assert.ok(ui.select('data-action', 'confirm-forget'));
+  assert.equal(ui.select('data-action', 'export').props.href, '/feiyu-notes/export');
+  ui.click('data-action', 'confirm-forget');
+  await ui.settle();
+  await ui.settle();
+  assert.equal(ui.requests[1].options.method, 'POST');
+  assert.deepEqual(JSON.parse(ui.requests[1].options.body), { id: 'e1' });
+  assert.deepEqual(ui.entries(), ['d2', 'n1', 'd1']);
+  assert.equal(ui.select('data-essay-version', 0), undefined);
+});
+
+test('client essay: 数量只来自可见日记投影，没有随笔时不提示隐藏内容', async () => {
+  const payload = readingPayload();
+  payload.count = 999;
+  const ui = await mountReader(payload);
+  assert.match(textOf(ui.select('className', 'fy-meta')), /本地存储 · 3 条日记/);
+  assert.equal(textOf(ui.select('data-tab', 'diary')), '日记 3');
+  ui.click('data-type', 'essay');
+  assert.deepEqual(ui.entries(), []);
+  assert.match(ui.text(), /0 条记录/);
+  assert.doesNotMatch(ui.text(), /999|隐藏|私密|不可见随笔|保密/);
+  assert.equal(ui.select('data-action', 'latest-essay'), undefined);
+  assert.equal(ui.all('data-essay-version').length, 0);
 });
 
 test('client reading: 正文、关键词、双边日期共同筛选，空结果和日期倒置可恢复', async () => {

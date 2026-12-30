@@ -14,7 +14,7 @@ import path from 'node:path';
 
 import { apply } from '../src/host/index.mjs';
 import { archiveToFiles, createEmptyArchive, ensurePersonaStructure, normalizeDiaryEntry, packArchive, entryRef } from '../src/core/archive.mjs';
-import { zipSync } from '../src/core/zip.mjs';
+import { zipSync, unzipSync } from '../src/core/zip.mjs';
 import { queryHasSubstance, looksLikeWork } from '../src/core/recall.mjs';
 
 const NOW = Date.now();
@@ -1449,6 +1449,162 @@ function reviewTurn(h, text, id = 'reviewer') {
     end: () => h.emit('agent/turn-stopping', { agent }),
   };
 }
+
+async function essayHost(home) {
+  const h = makeHarness();
+  apply(h.ctx, { dataDir: dataDirFor(home) });
+  const svc = h.provided.get('feiyuMemory');
+  await svc.snapshot();
+  const panel = async () => JSON.parse((await h.callRoute('/feiyu-notes/state')).body);
+  return { h, svc, panel };
+}
+
+test('随笔：静默唤醒可自愿写作，重启后续写、修订都保留原稿，面板删除后不会复活', async () => {
+  await withHome(async home => {
+    const { h, svc } = await essayHost(home);
+    const { agent } = wakeForReview(h);
+    const write = await h.tools.get('feiyu_essay').execute({ action: '写下', text: '我想描一描窗上的霜。' }, { agent });
+    assert.equal(write.ok, true, write.text);
+    const { id, hidden } = JSON.parse(write.text);
+    assert.equal(hidden, false);
+    h.emit('agent/turn-stopping', { agent });
+    assert.equal((await svc.snapshot()).diaryCount, 0);
+    assert.equal(h.requests.length, 0);
+    const fresh = await essayHost(home);
+    const turn = reviewTurn(fresh.h, '窗上有什么？');
+    await turn.ok('essay', { action: '续写', id, text: '尖尖的，像一片叶子。' });
+    const draft = await turn.ok('essay', { action: '翻阅', id });
+    assert.equal(draft.text, '我想描一描窗上的霜。\n\n尖尖的，像一片叶子。');
+    await turn.ok('essay', { action: '修订', id, text: '霜在窗上画了一片叶子。' });
+    const state = await fresh.panel();
+    assert.equal(state.count, 1);
+    assert.equal(state.diary[0].kind, 'essay');
+    assert.equal(state.diary[0].text, '霜在窗上画了一片叶子。');
+    assert.deepEqual(state.diary[0].versions.map(v => v.text), ['我想描一描窗上的霜。', '尖尖的，像一片叶子。', '霜在窗上画了一片叶子。']);
+    const resp = await fresh.h.callRoute('/feiyu-notes/forget', { method: 'POST', body: { id } });
+    assert.equal(JSON.parse(resp.body).removed, true);
+    assert.equal(existsSync(path.join(dataDirFor(home), 'essays.jsonl')), false);
+    assert.equal((await (await essayHost(home)).panel()).count, 0);
+  });
+});
+
+test('随笔：隐藏篇仅主动翻阅可见，不进面板、召回、导出或固化，公开包还原不丢私稿', async () => {
+  await withHome(async home => {
+    const { h, svc, panel } = await essayHost(home);
+    const turn = reviewTurn(h, '你想写点什么吗？');
+    const secret = '灯塔第七扇窗';
+    const { id } = await turn.ok('essay', { action: '写下', hidden: true, text: secret });
+    await turn.ok('essay', { action: '续写', id, text: '窗外有白鸟。' });
+    assert.equal((await turn.call('essay', { action: '修订', id, text: '另一版', hidden: false })).ok, false);
+    assert.equal((await panel()).count, 0);
+    await turn.ok('essay', { action: '写下', text: '岸边的旧船' });
+    const state = await panel();
+    assert.equal(state.count, 1);
+    assert.doesNotMatch(JSON.stringify(state), /灯塔第七扇窗|窗外有白鸟|hidden/);
+    assert.equal(await svc.forget(id), false);
+    h.emit('session/event', turn.agent, { type: 'assistant/message', data: { content: [{ type: 'text', text: secret }] } });
+    turn.end();
+    assert.equal((await svc.snapshot()).diaryCount, 0);
+    assert.equal(h.requests.length, 0);
+    const packet = await h.callRoute('/feiyu-notes/export');
+    const contents = unzipSync(packet.body).map(e => e.text()).join('\n');
+    assert.match(contents, /岸边的旧船/);
+    assert.ok(!contents.includes(secret) && !contents.includes(id));
+    const pack = await svc.exportPack();
+    await svc.importPack(pack, 'replace');
+    const fresh = await essayHost(home);
+    const next = reviewTurn(fresh.h, '灯塔第七扇窗');
+    fresh.h.emit('agent/created', { agent: next.agent });
+    assert.ok(!next.agent.contexts[0].text().includes('窗外有白鸟'));
+    assert.equal((await next.call('recall', { query: secret })).found, 0);
+    assert.equal((await next.ok('essay', { action: '翻阅', query: '白鸟' })).items[0].id, id);
+    assert.equal((await next.ok('essay', { action: '翻阅', id })).text, `${secret}\n\n窗外有白鸟。`);
+    assert.equal(await fresh.svc.burn(), true);
+    assert.equal(existsSync(path.join(dataDirFor(home), 'essays.jsonl')), false);
+  });
+});
+
+test('水底：可反复收回和公开，旧包不能重新公开，跨重启不增加或丢失原稿', async () => {
+  await withHome(async home => {
+    const { h, svc, panel } = await essayHost(home);
+    const turn = reviewTurn(h, '写点什么？');
+    const { id } = await turn.ok('essay', { action: '写下', text: '三点钟的月亮' });
+    const pack = await svc.exportPack();
+    const change = { action: '设置可见性', id };
+    assert.equal((await turn.call('essay', change)).ok, false);
+    assert.equal((await turn.call('essay', { ...change, hidden: 'false' })).ok, false);
+    assert.equal((await turn.call('essay', { ...change, hidden: true, text: '不应改写' })).ok, false);
+    assert.equal((await panel()).count, 1);
+    assert.deepEqual(await turn.ok('essay', { ...change, hidden: true }), { id, hidden: true, version: 1 });
+    assert.equal((await panel()).count, 0);
+    assert.equal(await svc.forget(id), false);
+    await turn.ok('essay', { action: '续写', id, text: '沉到水里去了。' });
+    await svc.importPack(pack);
+    await svc.importPack(pack, 'replace');
+    const fresh = await essayHost(home);
+    assert.equal((await fresh.panel()).count, 0);
+    const exported = await fresh.h.callRoute('/feiyu-notes/export');
+    assert.ok(!unzipSync(exported.body).some(e => e.name === 'essays.jsonl'));
+    const next = reviewTurn(fresh.h, '你愿意分享吗？');
+    const draft = await next.ok('essay', { action: '翻阅', id });
+    assert.equal(draft.hidden, true);
+    assert.equal(draft.text, '三点钟的月亮\n\n沉到水里去了。');
+    for (const hidden of [false, true, false]) {
+      assert.deepEqual(await next.ok('essay', { ...change, hidden }), { id, hidden, version: 2 });
+      assert.equal((await fresh.panel()).count, hidden ? 0 : 1);
+    }
+    const restored = (await (await essayHost(home)).panel()).diary[0];
+    assert.equal(restored.text, draft.text);
+    assert.deepEqual(restored.versions, draft.versions);
+    await mkdir(path.join(dataDirFor(home), `essays.jsonl.tmp-${process.pid}`));
+    assert.equal((await next.call('essay', { ...change, hidden: true })).ok, false);
+    assert.equal((await fresh.panel()).count, 1);
+  });
+});
+
+test('随笔：合并导入保留较长版本，分叉不覆盖，坏行阻止覆盖本地原稿', async () => {
+  await withHome(async home => {
+    const { h, svc, panel } = await essayHost(home);
+    const turn = reviewTurn(h, '随便写写');
+    const { id } = await turn.ok('essay', { action: '写下', text: '雨停了。' });
+    const first = await svc.exportPack(path.join(home, 'first.dshpack'));
+    await turn.ok('essay', { action: '续写', id, text: '灯亮了。' });
+    const second = await svc.exportPack(path.join(home, 'second.dshpack'));
+    await svc.importPack(first);
+    assert.equal((await panel()).diary[0].versions.length, 2);
+    await svc.importPack(first, 'replace');
+    await svc.importPack(second);
+    assert.equal((await panel()).diary[0].versions.length, 2);
+    await svc.importPack(first, 'replace');
+    const alternate = reviewTurn(h, '再写一段');
+    await alternate.ok('essay', { action: '续写', id, text: '风起了。' });
+    assert.match((await svc.importPack(second)).warnings.join(''), /随笔版本冲突/);
+    assert.equal((await panel()).diary[0].text, '雨停了。\n\n风起了。');
+    const file = path.join(dataDirFor(home), 'essays.jsonl');
+    const damaged = await readFile(file, 'utf8') + '{';
+    await writeFile(file, damaged);
+    const fresh = await essayHost(home);
+    assert.equal((await fresh.svc.snapshot()).ready, false);
+    assert.equal(await readFile(file, 'utf8'), damaged);
+  });
+});
+
+test('随笔：别记、回合结束、含密钥和磁盘写失败均不能报告保存成功', async () => {
+  await withHome(async home => {
+    const { h, panel } = await essayHost(home);
+    const args = { action: '写下', text: '一幅画' };
+    const no = reviewTurn(h, '这轮别记');
+    assert.equal((await no.call('essay', args)).ok, false);
+    assert.equal((await no.call('essay', { action: '翻阅' })).ok, false);
+    const turn = reviewTurn(h, '随你写');
+    assert.equal((await turn.call('essay', { ...args, text: `sk-${'A'.repeat(22)}` })).ok, false);
+    await mkdir(path.join(dataDirFor(home), `essays.jsonl.tmp-${process.pid}`));
+    assert.equal((await turn.call('essay', args)).ok, false);
+    h.emit('session/event', turn.agent, { type: 'turn/end' });
+    assert.equal((await turn.call('essay', { action: '翻阅' })).ok, false);
+    assert.equal((await panel()).count, 0);
+  });
+});
 
 // 4.5 保存的首组没有草稿键、版本、独立来源或全局进度。
 async function withReviewedGroup(run) {

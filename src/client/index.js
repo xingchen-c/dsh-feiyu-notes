@@ -351,7 +351,7 @@ window.__ModuleLoader__.load({
         const version = currentVersion(item);
         const haystack = [version.text, ...(item.keywords || []), ...(view.tab === 'review'
           ? version.ids.map((id) => byId.get(id)?.text || '') : [])].join(' ').toLowerCase();
-        const type = view.tab === 'diary' ? item.kind === 'note' ? 'note' : 'diary' : item.status;
+        const type = view.tab === 'diary' ? ['note', 'essay'].includes(item.kind) ? item.kind : 'diary' : item.status;
         return (!view.query.trim() || haystack.includes(view.query.trim().toLowerCase()))
           && (view.type === 'all' || view.type === type)
           && ((!view.from && !view.to) || sourceDates(item).some((date) =>
@@ -360,10 +360,12 @@ window.__ModuleLoader__.load({
       const item = found.find((row) => row.id === view.id) || found[0];
       const versionIndex = view.tab === 'review' && item
         ? view.id === item.id && view.version !== null ? Math.min(view.version, item.versions.length - 1) : item.versions.length - 1
+        : view.tab === 'diary' && item?.kind === 'essay' && view.id === item.id && view.version !== null
+          ? Math.min(view.version, item.versions.length - 1)
         : null;
-      const version = item && (view.tab === 'review' ? item.versions[versionIndex] : item);
+      const version = item && (versionIndex !== null ? item.versions[versionIndex] : item);
       const auxiliaryError = view.tab === 'hand' ? d.handNotesError : view.tab === 'review' ? d.reviewsError : false;
-      const filters = view.tab === 'diary' ? [['all', '全部'], ['diary', '日记'], ['note', '随手记']]
+      const filters = view.tab === 'diary' ? [['all', '全部'], ['diary', '日记'], ['essay', '水底'], ['note', '随手记']]
         : view.tab === 'review' ? [['all', '全部'], ['active', '草稿'], ['retained', '已留下'], ['needsReview', '待复核'], ['withdrawn', '撤回 / 放下']] : [];
       let countLabel = `${found.length} 条${view.tab === 'review' ? '回望' : view.tab === 'hand' ? '手记' : '记录'}`;
       if (view.tab === 'review' && view.type === 'retained') countLabel = `${found.length} 条已留下`;
@@ -435,7 +437,7 @@ window.__ModuleLoader__.load({
       function renderReading() {
         const context = view.tab === 'hand' ? '手记 / 手写短笺' : view.tab === 'review'
           ? (item?.origin === 'revisit' ? '回望 / 自主回望' : item?.status === 'retained' ? '回望 / 已留下' : '回望 / 整理草稿')
-          : item?.kind === 'note' ? '日记 / 随手记' : '日记 / 当时记下的事';
+          : item?.kind === 'essay' ? '日记 / 水底' : item?.kind === 'note' ? '日记 / 随手记' : '日记 / 当时记下的事';
         const header = h('div', { className: 'fy-reading-head' },
           h('button', { type: 'button', className: 'fy-text-button fy-back-list', 'data-action': 'back-list',
             onClick: () => changeView({ detail: false, focus: 'list', id: item?.id || null }) }, '返回列表'),
@@ -468,11 +470,21 @@ window.__ModuleLoader__.load({
           diary.filter((entry) => entry.link?.id === item.id).forEach((entry) => linked.push({ source: entry,
             label: entry.link.type === 'correction' ? '后来更正' : '后来的日记' }));
           page = [h('div', { className: 'fy-dateline', key: 'date' }, dateLabel(item.date, true),
-            item.kind === 'note' && h(Badge, { text: '随手记' })), title, h(Body, { key: 'body', text: item.text }),
+            ['note', 'essay'].includes(item.kind) && h(Badge, { text: item.kind === 'essay' ? '水底' : '随手记' })), title,
+          item.kind === 'essay' && h('div', { className: 'fy-versions', 'aria-label': '随笔阅读内容', key: 'versions' },
+            h('button', { type: 'button', 'data-action': 'latest-essay', 'aria-pressed': versionIndex === null,
+              ref: (element) => { if (versionIndex === null) focusElement(element, 'version'); },
+              onClick: () => openVersion(null) }, '最新全文'),
+            versionIndex !== null && h('span', { className: 'fy-hint' }, `${version.action}原文 · 第 ${versionIndex + 1} 次记录`)),
+          item.kind === 'essay' && versionIndex !== null && h('p', { className: 'fy-notice', key: 'notice' },
+            version.action === '续写' ? '当次续写的原文，只包含追加部分。' : `当次${version.action}的原文。`),
+          h(Body, { key: 'body', text: version.text }),
           (item.keywords || []).length > 0 && h('div', { className: 'fy-keywords', 'aria-label': '日记关键词', key: 'keywords' },
             item.keywords.map((keyword) => h('button', { key: keyword, type: 'button', className: 'fy-keyword', 'data-keyword': keyword,
               onClick: () => changeView({ query: keyword, from: '', to: '', type: 'all', detail: false, focus: 'search', version: null, returnReview: null }) }, keyword))),
-          h('p', { className: 'fy-foot-note', key: 'foot' }, item.kind === 'note' ? '历史随手记，保留原文。' : '日记原文'),
+          h('p', { className: 'fy-foot-note', key: 'foot' }, item.kind === 'essay'
+            ? versionIndex === null ? '随笔最新全文' : '随笔写作原文'
+            : item.kind === 'note' ? '历史随手记，保留原文。' : '日记原文'),
           item.quote && h('details', { className: 'fy-sources fy-quote', key: 'quote', 'data-action': 'quote' },
             h('summary', null, '当时的原话片段'), h('blockquote', null, item.quote)),
           h('div', { className: 'fy-forget', key: 'forget' }, confirming === item.id
@@ -482,7 +494,13 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', key: 'no', disabled: Boolean(busy), onClick: () => setConfirming(null) }, '算了')]
             : h('button', { type: 'button', 'data-action': 'forget', disabled: Boolean(busy) || refreshing || d.degraded,
               title: d.degraded ? '档案只读，暂时无法删除' : '从档案里删掉这一条', onClick: () => setConfirming(item.id) }, '忘掉'))];
-          margin = [h('section', { key: 'reviews' }, h('h3', null, '后来再读', h('span', { className: 'fy-count' }, related.length)),
+          margin = [item.kind === 'essay' && h('section', { key: 'essay-history' }, h('h3', null, '写作历史'),
+            item.versions.map((v, index) => h('div', { key: index, className: `fy-history${index === versionIndex ? ' fy-history-current' : ''}` },
+              h('button', { type: 'button', 'data-essay-version': index, 'aria-pressed': index === versionIndex,
+                ref: (element) => { if (index === versionIndex) focusElement(element, 'version'); },
+                onClick: () => openVersion(index) }, `${index + 1} · ${v.action}`, index === versionIndex ? '　正在读' : ''),
+              h('small', null, new Date(v.at).toLocaleString('zh-CN', { hour12: false }))))),
+          h('section', { key: 'reviews' }, h('h3', null, '后来再读', h('span', { className: 'fy-count' }, related.length)),
             d.reviewsError ? h('p', { className: 'fy-hint' }, '回望暂时读不到，可以稍后刷新。')
               : related.length ? related.map((review) => h('div', { className: 'fy-side-item', key: review.id },
                 h('div', { className: 'fy-side-meta' }, groupLabel(review), '　', kindLabel(latest(review).kind, review.origin), '　', h(Badge, { status: review.status, origin: review.origin })),
@@ -528,7 +546,7 @@ window.__ModuleLoader__.load({
       }
 
       const facts = d.facts || {};
-      const meta = [`本地存储 · ${d.count || 0} 条日记`];
+      const meta = [`本地存储 · ${diary.length} 条日记`];
       if (facts.days > 0) meta.push(`认识 ${facts.days} 天`);
       if (facts.nickname) meta.push(`他管我叫“${facts.nickname}”`);
       if (d.degraded) meta.push('档案只读');
@@ -579,7 +597,8 @@ window.__ModuleLoader__.load({
             ref: (element) => { if (item?.id === row.id) focusElement(element, 'list'); },
             onClick: () => changeView({ id: row.id, version: null, detail: true, returnReview: null, focus: 'title' }) },
           h('span', { className: 'fy-entry-top' }, h('span', null, view.tab === 'review' ? `${groupLabel(row)} · 来源 ${sourceDates(row).map((date) => dateLabel(date)).join('、') || '未注明日期'}` : dateLabel(row.date)),
-            view.tab === 'review' ? h(Badge, { status: row.status, origin: row.origin }) : row.kind === 'note' && h(Badge, { text: '随手记' })),
+            view.tab === 'review' ? h(Badge, { status: row.status, origin: row.origin })
+              : ['note', 'essay'].includes(row.kind) && h(Badge, { text: row.kind === 'essay' ? '水底' : '随手记' })),
           h('span', { className: 'fy-entry-title' }, excerpt(currentVersion(row).text)),
           h('span', { className: 'fy-entry-copy' }, currentVersion(row).text)))
             : h('div', { className: 'fy-empty' }, rows.length ? '没有找到这段记录。' : view.tab === 'hand' ? '还没有手记。' : view.tab === 'review' ? '还没有回望草稿。' : '还没有日记。多聊几句，我就会有东西可记。'))),

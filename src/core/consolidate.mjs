@@ -413,7 +413,7 @@ export function makeDiaryId(now, existing, deletedIds = []) {
  * @param {number} now 写入时刻
  * @returns {string} YYYY-MM-DD
  */
-function localDiaryDate(now) {
+export function localDiaryDate(now) {
   const d = new Date(now);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
