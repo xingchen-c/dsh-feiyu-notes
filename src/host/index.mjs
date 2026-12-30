@@ -38,6 +38,7 @@ import {
 // 原来的 evaluateGate 那套关键词闸门拆了（见 turn-stopping 里的注释）。
 // SUPPRESS_RE 留着 —— "别记"是用户的控制，不是启发式。
 import { SUPPRESS_RE } from '../core/gate.mjs';
+import { reconcileReview, registerReview, reviewCommand } from './review.mjs';
 import { buildIndex, searchScores, topHitScores, recallWithLinks, sceneExperiences, selectRecallPool, queryHasSubstance, looksLikeWork, parseTimeHint, DEFAULT_RECALL_OPTIONS } from '../core/recall.mjs';
 import { overlap } from '../core/keywords.mjs';
 import { scrub } from '../core/privacy.mjs';
@@ -924,7 +925,7 @@ export function apply(ctx, rawConfig) {
   /** 连续写盘失败次数 —— 到 3 次就把 degraded 置真，让面板能看出来 */
   let writeFailures = 0;
 
-  function persist(change, onPublished) {
+  function persist(change, onPublished, resetReview = false) {
     if (!ready) return Promise.resolve(false);
     writeChain = writeChain
       .then(async () => {
@@ -938,7 +939,15 @@ export function apply(ctx, rawConfig) {
         merged.manifest.updated_at = Date.now();
         merged.manifest.diary_count = merged.diary.length;
         merged.manifest.model_stats = diagnostics.tasks;
-        await writeArchiveDir(archiveDirectory, archiveToFiles(merged), files);
+        const output = archiveToFiles(merged);
+        const reviewDir = path.join(archiveDirectory, 'review');
+        if (existsSync(reviewDir)) {
+          const texts = new Map(merged.diary.map(e => [e.id, e.text]));
+          if (resetReview || archive.diary.some(e => texts.get(e.id) !== e.text)) {
+            await reconcileReview(archiveDirectory, merged.diary, output, files, resetReview);
+          }
+        }
+        await writeArchiveDir(archiveDirectory, output, files);
         archive = merged;
         personaBaseline = archive.persona;
         loadedIds = new Set(archive.diary.map(e => e.id));
@@ -1261,7 +1270,10 @@ export function apply(ctx, rawConfig) {
       if (typeof id !== 'string') return;
       const s = stateOf(id);
 
-      if (event?.type === 'turn/start') s.hasUserInput = false;
+      if (event?.type === 'turn/start') {
+        s.hasUserInput = false;
+        s.review = null;
+      }
       if (event?.type === 'user/message') {
         // 必须过滤掉注入的消息，只要真人打的字
         if (event.data?.source?.kind !== 'user') return;
@@ -1272,7 +1284,8 @@ export function apply(ctx, rawConfig) {
           .trim();
         if (text === '') return;
 
-        if (!s.hasUserInput) {
+        const first = !s.hasUserInput;
+        if (first) {
           s.turnMessages = [];
           s.suppressed = false;
         }
@@ -1281,7 +1294,10 @@ export function apply(ctx, rawConfig) {
         s.lastUserSeq = event.seq;
         s.visibleDiary = [];
         s.renderCache = { turn: -1, text: '' }; // 新一轮，作废缓存
-        if (s.suppressed || SUPPRESS_RE.test(text)) {
+        const command = reviewCommand(text);
+        const suppressed = s.suppressed || SUPPRESS_RE.test(text);
+        s.review = first && !suppressed ? command : null;
+        if (suppressed || command) {
           s.suppressed = true;
           s.lastUserText = '';
           s.turnMessages = [];
@@ -1513,8 +1529,9 @@ export function apply(ctx, rawConfig) {
       const s = stateOf(id);
       if (!s.hasUserInput) return;
       s.hasUserInput = false;
+      s.review = null;
       if (s.suppressed) {
-        log('用户说了别记，跳过');
+        log('本轮不记录，跳过');
         return;
       }
 
@@ -1737,6 +1754,7 @@ export function apply(ctx, rawConfig) {
     for (const [id, s] of sessionStates) {
       if (matches(id)) {
         s.hasUserInput = false;
+        s.review = null;
         s.lastUserText = '';
         s.turnMessages = [];
         s.transcript = [];
@@ -1876,7 +1894,7 @@ export function apply(ctx, rawConfig) {
           s.pendingRecall = [];
           s.pendingRecallTurn = -1;
         }
-      });
+      }, mode === 'replace');
       if (!saved) throw new Error('档案写入失败，未能完成导入');
       return { warnings, diaryCount: archive.diary.length, mode };
     },
@@ -1887,7 +1905,7 @@ export function apply(ctx, rawConfig) {
         const empty = createEmptyArchive(Date.now(), ensurePersonaStructure(readBundledDefaultPersona()));
         empty.manifest.deleted_ids = [...new Set([...base.manifest.deleted_ids, ...base.diary.map(e => e.id)])];
         return empty;
-      });
+      }, undefined, true);
       if (!saved) return false;
       discardRecordings();
       for (const s of sessionStates.values()) {
@@ -2256,6 +2274,29 @@ export function apply(ctx, rawConfig) {
   }
 
   ctx.inject(['tools'], (scope) => {
+    registerReview(scope, {
+      dir: archiveDirectory,
+      authorize: id => sessionStates.get(id)?.review,
+      write: writeFileAtomic,
+      getPersistence: () => ctx.get('sessionPersistence'),
+      async schedule(run) {
+        await loadPromise;
+        if (!ready) throw new Error('档案未就绪');
+        const task = writeChain.then(async () => {
+          const { files, warnings } = await readArchiveDir(archiveDirectory);
+          if (warnings.length || !files.size) throw new Error('档案读取不完整');
+          const disk = readWritableArchive(files);
+          return run(disk.diary, {
+            nickname: disk.relationship.nickname,
+            thirdParty: config.thirdPartyRedaction,
+            amountThreshold: config.amountThreshold,
+          });
+        });
+        writeChain = task.then(() => {}, () => {});
+        return task;
+      },
+    });
+    log('历史整理工具已注册');
     scope.effect(
       () =>
         scope.tools.register({
