@@ -62,10 +62,10 @@ window.__ModuleLoader__.load({
       .fy-text-button { background: none; padding: 0; color: var(--fy-accent) !important; }
       .fy-nav {
         width: 100%; max-width: 1500px; margin: 23px auto 0; padding: 0 38px;
-        display: flex; flex: 0 0 auto; gap: 29px;
+        display: flex; flex: 0 0 auto; flex-wrap: wrap; gap: 0 29px;
       }
       .fy-nav button {
-        display: flex; align-items: center; gap: 9px; background: none; color: var(--fy-ink);
+        display: flex; flex: 0 0 auto; align-items: center; gap: 9px; background: none; color: var(--fy-ink); white-space: nowrap;
         padding: 9px 4px 14px; border-bottom: 3px solid transparent; font-size: 15px;
       }
       .fy-nav button[aria-current=page] { color: var(--fy-ink); border-bottom-color: var(--fy-accent); font-weight: 600; }
@@ -192,7 +192,7 @@ window.__ModuleLoader__.load({
         .fy-brand h1 { font-size: 18px; }
         .fy-meta { font-size: 13px; }
         .fy-tools { font-size: 13px; gap: 6px 12px; justify-content: flex-end; max-width: 125px; }
-        .fy-nav { padding: 0 18px; gap: 25px; margin-top: 18px; }
+        .fy-nav { padding: 0 18px; gap: 0 18px; margin-top: 18px; }
         .fy-nav button { font-size: 15px; padding-bottom: 12px; }
         .fy-shell { width: calc(100% - 24px); display: block; margin-bottom: 14px; border-radius: 0 10px 10px 10px; }
         .fy-catalog { border: 0; height: 100%; }
@@ -245,6 +245,14 @@ window.__ModuleLoader__.load({
       : version.kind === '撤回' ? `${kindLabel(version.kind, origin)}理由` : `修订 ${index}`;
     const emptyView = (tab) => ({ tab, id: null, query: '', from: '', to: '', type: 'all', version: null,
       detail: false, returnReview: null, focus: null });
+
+    function entryTab(entry) {
+      switch (entry.kind) {
+        case 'note': return 'note';
+        case 'essay': return 'essay';
+        default: return 'diary';
+      }
+    }
 
     function excerpt(text, limit = 28) {
       const first = text.trim().split(/[。！？\n]/, 1)[0] || text.trim();
@@ -336,13 +344,16 @@ window.__ModuleLoader__.load({
       }
 
       const d = data || {};
-      const diary = d.diary || [];
+      const entries = d.diary || [];
+      const diary = entries.filter((entry) => entryTab(entry) === 'diary');
+      const notes = entries.filter((entry) => entryTab(entry) === 'note');
+      const essays = entries.filter((entry) => entryTab(entry) === 'essay');
       const handNotes = d.handNotes || [];
       const reviews = (d.reviews || []).filter((review) => review.versions.length > 0);
       const retainedCount = reviews.filter((review) => review.status === 'retained').length;
       const draftCount = reviews.filter(isDraft).length;
-      const byId = new Map(diary.map((entry) => [entry.id, entry]));
-      const rows = view.tab === 'diary' ? diary : view.tab === 'hand' ? handNotes : reviews;
+      const byId = new Map(entries.map((entry) => [entry.id, entry]));
+      const rows = { diary, hand: handNotes, note: notes, essay: essays, review: reviews }[view.tab];
       const currentVersion = (item) => view.tab === 'review' ? latest(item) : item;
       const sourceDates = (item) => view.tab === 'review'
         ? [...new Set(latest(item).ids.map((id) => byId.get(id)?.date).filter(Boolean))]
@@ -351,23 +362,22 @@ window.__ModuleLoader__.load({
         const version = currentVersion(item);
         const haystack = [version.text, ...(item.keywords || []), ...(view.tab === 'review'
           ? version.ids.map((id) => byId.get(id)?.text || '') : [])].join(' ').toLowerCase();
-        const type = view.tab === 'diary' ? ['note', 'essay'].includes(item.kind) ? item.kind : 'diary' : item.status;
         return (!view.query.trim() || haystack.includes(view.query.trim().toLowerCase()))
-          && (view.type === 'all' || view.type === type)
+          && (view.type === 'all' || view.type === item.status)
           && ((!view.from && !view.to) || sourceDates(item).some((date) =>
             (!view.from || date >= view.from) && (!view.to || date <= view.to)));
       });
       const item = found.find((row) => row.id === view.id) || found[0];
       const versionIndex = view.tab === 'review' && item
         ? view.id === item.id && view.version !== null ? Math.min(view.version, item.versions.length - 1) : item.versions.length - 1
-        : view.tab === 'diary' && item?.kind === 'essay' && view.id === item.id && view.version !== null
+        : view.tab === 'essay' && item && view.id === item.id && view.version !== null
           ? Math.min(view.version, item.versions.length - 1)
         : null;
       const version = item && (versionIndex !== null ? item.versions[versionIndex] : item);
       const auxiliaryError = view.tab === 'hand' ? d.handNotesError : view.tab === 'review' ? d.reviewsError : false;
-      const filters = view.tab === 'diary' ? [['all', '全部'], ['diary', '日记'], ['essay', '水底'], ['note', '随手记']]
-        : view.tab === 'review' ? [['all', '全部'], ['active', '草稿'], ['retained', '已留下'], ['needsReview', '待复核'], ['withdrawn', '撤回 / 放下']] : [];
-      let countLabel = `${found.length} 条${view.tab === 'review' ? '回望' : view.tab === 'hand' ? '手记' : '记录'}`;
+      const filters = view.tab === 'review' ? [['all', '全部'], ['active', '草稿'], ['retained', '已留下'], ['needsReview', '待复核'], ['withdrawn', '撤回 / 放下']] : [];
+      const tabLabel = { diary: '日记', hand: '手写笺', note: '随手记', essay: '水底', review: '回望' }[view.tab];
+      let countLabel = view.tab === 'essay' ? `${found.length} 篇随笔` : `${found.length} 条${tabLabel}`;
       if (view.tab === 'review' && view.type === 'retained') countLabel = `${found.length} 条已留下`;
       else if (view.tab === 'review' && view.type === 'all' && reviews.some((review) => review.origin === 'revisit')) {
         countLabel = `${found.length} 条回望 · ${found.filter(isDraft).length} 条草稿`;
@@ -412,7 +422,7 @@ window.__ModuleLoader__.load({
       function openDiary(id, fromReview = false) {
         const returnReview = fromReview ? { ...view, id: item.id, version: versionIndex,
           listPosition: { key: scroll.current.listKey, top: scroll.current.listTop } } : view.returnReview;
-        changeView({ ...emptyView('diary'), id, detail: true, focus: 'title', returnReview });
+        changeView({ ...emptyView(entryTab(byId.get(id))), id, detail: true, focus: 'title', returnReview });
       }
 
       function openReview(id) {
@@ -435,14 +445,14 @@ window.__ModuleLoader__.load({
       }
 
       function renderReading() {
-        const context = view.tab === 'hand' ? '手记 / 手写短笺' : view.tab === 'review'
+        const context = view.tab === 'hand' ? '手写笺 / 手写短笺' : view.tab === 'review'
           ? (item?.origin === 'revisit' ? '回望 / 自主回望' : item?.status === 'retained' ? '回望 / 已留下' : '回望 / 整理草稿')
-          : item?.kind === 'essay' ? '日记 / 水底' : item?.kind === 'note' ? '日记 / 随手记' : '日记 / 当时记下的事';
+          : view.tab === 'essay' ? '水底 / 随笔' : view.tab === 'note' ? '随手记 / 历史原文' : '日记 / 当时记下的事';
         const header = h('div', { className: 'fy-reading-head' },
           h('button', { type: 'button', className: 'fy-text-button fy-back-list', 'data-action': 'back-list',
             onClick: () => changeView({ detail: false, focus: 'list', id: item?.id || null }) }, '返回列表'),
           h('span', null, context),
-          view.returnReview && view.tab === 'diary' && h('button', { type: 'button', className: 'fy-text-button',
+          view.returnReview && ['diary', 'note', 'essay'].includes(view.tab) && h('button', { type: 'button', className: 'fy-text-button',
             'data-action': 'return-review', onClick: () => {
               const { listPosition, ...back } = view.returnReview;
               scroll.current.listKey = listPosition.key;
@@ -458,16 +468,16 @@ window.__ModuleLoader__.load({
         let page;
         let margin;
         if (view.tab === 'hand') {
-          page = [h('div', { className: 'fy-dateline', key: 'date' }, '未注明日期', h(Badge, { text: '手记' })),
+          page = [h('div', { className: 'fy-dateline', key: 'date' }, '未注明日期', h(Badge, { text: '手写笺' })),
             title, h('div', { className: 'fy-hand-paper', key: 'text' }, item.text),
             h('p', { className: 'fy-foot-note', key: 'foot' }, '来自 手记.md')];
           margin = h('section', null, h('h3', null, '原样留着'), h('p', null, '短笺独立保存，按原文阅读。'),
             h('p', { className: 'fy-hint' }, '没有关联日记'));
-        } else if (view.tab === 'diary') {
+        } else if (['diary', 'note', 'essay'].includes(view.tab)) {
           const related = reviews.filter((review) => review.versions.some((v) => v.ids.includes(item.id)));
           const linked = [];
           if (item.link) linked.push({ source: byId.get(item.link.id), label: item.link.type === 'correction' ? '更正了这篇' : '接着这篇往下写' });
-          diary.filter((entry) => entry.link?.id === item.id).forEach((entry) => linked.push({ source: entry,
+          entries.filter((entry) => entry.link?.id === item.id).forEach((entry) => linked.push({ source: entry,
             label: entry.link.type === 'correction' ? '后来更正' : '后来的日记' }));
           page = [h('div', { className: 'fy-dateline', key: 'date' }, dateLabel(item.date, true),
             ['note', 'essay'].includes(item.kind) && h(Badge, { text: item.kind === 'essay' ? '水底' : '随手记' })), title,
@@ -558,7 +568,7 @@ window.__ModuleLoader__.load({
       h('div', { className: 'fy-tools' }, h('button', { type: 'button', className: 'fy-text-button', 'data-action': 'refresh',
         disabled: refreshing || Boolean(busy), onClick: refresh }, refreshing ? '正在刷新…' : '刷新'),
       h('a', { href: `${API}/export`, download: '', 'data-action': 'export' }, '导出档案'))),
-      h('nav', { className: 'fy-nav', 'aria-label': '内容分类' }, [['diary', '日记', diary.length], ['hand', '手记', handNotes.length], ['review', '回望', reviews.length]].map(([tab, label, count]) =>
+      h('nav', { className: 'fy-nav', 'aria-label': '内容分类' }, [['diary', '日记', diary.length], ['hand', '手写笺', handNotes.length], ['note', '随手记', notes.length], ['essay', '水底', essays.length], ['review', '回望', reviews.length]].map(([tab, label, count]) =>
         h('button', { type: 'button', key: tab, 'data-tab': tab, 'aria-current': view.tab === tab ? 'page' : undefined,
           title: tab === 'review' ? `${reviews.length} 条回望：${draftCount} 条草稿，${retainedCount} 条已留下` : undefined,
           onClick: () => changeView(emptyView(tab)) }, label, h('span', { className: 'fy-count' }, count)))),
@@ -568,14 +578,14 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'fy-text-button', onClick: refresh, disabled: refreshing }, '再试一次')),
         data && d.ready === false && h('p', { className: 'fy-notice', role: 'status' }, '档案尚未就绪，可以稍后刷新。'),
         d.degraded && h('p', { className: 'fy-notice' }, '档案处于只读状态，仍可阅读和导出。'),
-        d.handNotesError && h('p', { className: 'fy-notice', role: 'status' }, '手记暂时读不到，不影响阅读日记。'),
+        d.handNotesError && h('p', { className: 'fy-notice', role: 'status' }, '手写笺暂时读不到，不影响阅读日记。'),
         d.reviewsError && h('p', { className: 'fy-notice', role: 'status' }, '回望暂时读不到，不影响阅读日记。')),
       data && h('main', { className: `fy-shell${view.detail ? ' fy-detail' : ''}`, 'data-detail': view.detail },
         h('aside', { className: 'fy-catalog', 'aria-label': '条目列表' },
           h('div', { className: 'fy-filter' }, h('label', { className: 'fy-search' },
             h('span', { 'aria-hidden': true }, '⌕'), h('input', { type: 'search', value: view.query, 'data-filter': 'search',
-              'aria-label': view.tab === 'review' ? '搜索回望或来源正文' : view.tab === 'hand' ? '搜索手记正文' : '搜索日记正文或关键词',
-              placeholder: view.tab === 'review' ? '搜回望、来源正文' : view.tab === 'hand' ? '搜手记正文' : '搜正文、关键词',
+              'aria-label': view.tab === 'review' ? '搜索回望或来源正文' : view.tab === 'hand' ? '搜索手写笺正文' : `搜索${view.tab === 'essay' ? '随笔' : tabLabel}正文或关键词`,
+              placeholder: view.tab === 'review' ? '搜回望、来源正文' : view.tab === 'hand' ? '搜手写笺正文' : '搜正文、关键词',
               ref: (element) => focusElement(element, 'search'),
               onChange: (event) => changeView({ query: event.target.value, id: null, version: null, returnReview: null }) })),
           h('div', { className: 'fy-dates' }, ['from', 'to'].map((key) => h('label', { key }, key === 'from' ? '从' : '到',
@@ -584,7 +594,7 @@ window.__ModuleLoader__.load({
           view.tab === 'hand' && h('p', { className: 'fy-hint' }, '原短笺没有日期，按文件倒序排列。'),
           view.tab === 'review' && h('p', { className: 'fy-hint' }, '日期筛选对应来源日记。'),
           view.from && view.to && view.from > view.to && h('p', { className: 'fy-hint', role: 'status' }, '开始日期应不晚于结束日期。'),
-          h('div', { className: 'fy-chips', 'aria-label': '筛选类型' }, filters.map(([value, label]) =>
+          filters.length > 0 && h('div', { className: 'fy-chips', 'aria-label': '筛选类型' }, filters.map(([value, label]) =>
             h('button', { type: 'button', key: value, className: 'fy-chip', 'data-type': value, 'aria-pressed': view.type === value,
               onClick: () => changeView({ type: value, id: null, version: null, returnReview: null }) }, label)))),
         h('div', { className: 'fy-list-meta' }, h('span', { role: 'status', 'aria-live': 'polite' }, countLabel),
@@ -601,9 +611,9 @@ window.__ModuleLoader__.load({
               : ['note', 'essay'].includes(row.kind) && h(Badge, { text: row.kind === 'essay' ? '水底' : '随手记' })),
           h('span', { className: 'fy-entry-title' }, excerpt(currentVersion(row).text)),
           h('span', { className: 'fy-entry-copy' }, currentVersion(row).text)))
-            : h('div', { className: 'fy-empty' }, rows.length ? '没有找到这段记录。' : view.tab === 'hand' ? '还没有手记。' : view.tab === 'review' ? '还没有回望草稿。' : '还没有日记。多聊几句，我就会有东西可记。'))),
+            : h('div', { className: 'fy-empty' }, rows.length ? '没有找到这段记录。' : view.tab === 'diary' ? '还没有日记。多聊几句，我就会有东西可记。' : view.tab === 'review' ? '还没有回望草稿。' : view.tab === 'essay' ? '水底还没有随笔。' : `还没有${tabLabel}。`))),
         renderReading()),
-      h('footer', { className: 'fy-bottom' }, h('p', null, '导出为 .dshpack，不含手写手记和回望草稿。'),
+      h('footer', { className: 'fy-bottom' }, h('p', null, '导出为 .dshpack，不含手写笺和回望草稿。'),
         d.diagnostics && h('details', { className: 'fy-diagnostics', 'data-action': 'diagnostics' }, h('summary', null, '运行诊断'),
           h('pre', null, JSON.stringify(d.diagnostics, null, 2)))));
     }

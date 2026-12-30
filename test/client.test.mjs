@@ -442,10 +442,12 @@ async function mountReader(payload = readingPayload(), handler) {
   return reader;
 }
 
-test('client reading: 三种阅读分类来自真实状态，标题从正文提炼，不捏造标题或原话', async () => {
+test('client reading: 五个平级页签按真实分类独立计数，标题从正文提炼，不捏造标题或原话', async () => {
   const ui = await mountReader();
   assert.equal(ui.requests.length, 1, '重渲染不重复请求状态');
-  assert.deepEqual(ui.entries(), ['d2', 'n1', 'd1']);
+  assert.deepEqual(ui.entries(), ['d2', 'd1']);
+  assert.deepEqual(ui.all('data-tab').map((node) => textOf(node)), ['日记 2', '手写笺 2', '随手记 1', '水底 0', '回望 3']);
+  assert.equal(ui.all('data-type').length, 0, '日记没有二级类型筛选');
   assert.match(ui.reading(), /后来那盏灯又亮了/);
   assert.match(ui.reading(), /2026 年 1 月 12 日/);
   assert.match(ui.reading(), /我们沿着码头走回去/);
@@ -453,22 +455,22 @@ test('client reading: 三种阅读分类来自真实状态，标题从正文提�
   assert.ok(ui.select('data-reading-title', true).children.includes('后来那盏灯又亮了'));
   assert.equal(ui.select('data-action', 'export').props.href, '/feiyu-notes/export');
   assert.equal(ui.select('data-action', 'export').props.download, '');
-  assert.match(ui.text(), /不含手写手记和回望草稿/);
+  assert.match(ui.text(), /不含手写笺和回望草稿/);
 });
 
-test('client reading: 日记筛选包含普通日记类型，随手记只包含 note', async () => {
+test('client reading: 日记页包含普通日记类型，随手记页只包含 note', async () => {
   const payload = readingPayload();
   payload.diary.push(...['chat', 'disclosure', 'grievance'].map((kind) => ({
     id: kind, kind, date: '2026-01-06', keywords: [], text: `虚构的 ${kind} 记录。`,
   })));
   const ui = await mountReader(payload);
-  ui.click('data-type', 'diary');
   assert.deepEqual(ui.entries(), ['d2', 'd1', 'chat', 'disclosure', 'grievance']);
-  ui.click('data-type', 'note');
+  ui.click('data-tab', 'note');
   assert.deepEqual(ui.entries(), ['n1']);
   assert.match(ui.reading(), /历史随手记，保留原文/);
-  ui.click('data-type', 'all');
-  assert.equal(ui.entries().length, 6);
+  assert.equal(ui.all('data-type').length, 0);
+  ui.click('data-tab', 'diary');
+  assert.equal(ui.entries().length, 5);
 });
 
 function essayPayload() {
@@ -488,19 +490,23 @@ function essayPayload() {
   return payload;
 }
 
-test('client essay: 随笔独立标识与筛选，搜索和日期沿用日记页，历史随手记不混入', async () => {
+test('client essay: 水底独立标识与页签，搜索和日期沿用阅读列表，历史随手记不混入', async () => {
   const ui = await mountReader(essayPayload());
-  assert.deepEqual(ui.entries(), ['e1', 'd2', 'n1', 'd1']);
+  assert.deepEqual(ui.entries(), ['d2', 'd1']);
+  ui.click('data-tab', 'essay');
+  assert.deepEqual(ui.entries(), ['e1']);
+  assert.match(textOf(ui.select('className', 'fy-list-meta')), /1 篇随笔/);
+  assert.equal(ui.select('data-filter', 'search').props['aria-label'], '搜索随笔正文或关键词');
   assert.match(textOf(ui.select('data-entry', 'e1')), /水底/);
   assert.doesNotMatch(textOf(ui.select('data-entry', 'e1')), /随手记/);
-  assert.match(ui.reading(), /日记 \/ 水底/);
+  assert.match(ui.reading(), /水底 \/ 随笔/);
   assert.match(ui.reading(), /随笔最新全文/);
-  ui.click('data-type', 'diary');
+  ui.click('data-tab', 'diary');
   assert.deepEqual(ui.entries(), ['d2', 'd1']);
-  ui.click('data-type', 'note');
+  ui.click('data-tab', 'note');
   assert.deepEqual(ui.entries(), ['n1']);
   assert.equal(ui.select('data-action', 'latest-essay'), undefined);
-  ui.click('data-type', 'essay');
+  ui.click('data-tab', 'essay');
   assert.deepEqual(ui.entries(), ['e1']);
   ui.input('search', '晚风');
   assert.deepEqual(ui.entries(), ['e1'], '搜索最新完整正文中的续写');
@@ -512,12 +518,14 @@ test('client essay: 随笔独立标识与筛选，搜索和日期沿用日记页
   ui.input('to', '2026-01-15');
   assert.deepEqual(ui.entries(), []);
   ui.click('data-action', 'reset-filters');
-  assert.deepEqual(ui.entries(), ['e1', 'd2', 'n1', 'd1']);
+  assert.deepEqual(ui.entries(), ['e1']);
+  assert.equal(ui.all('data-type').length, 0);
 });
 
 test('client essay: 默认最新全文，写下、续写和修订历史均按当次输入原样阅读', async () => {
   const payload = essayPayload();
   const ui = await mountReader(payload);
+  ui.click('data-tab', 'essay');
   const body = () => textOf(ui.select('className', 'fy-body-copy'));
   assert.match(body(), /修订后的河堤有一排树/);
   assert.match(body(), /修订后又补上了晚风/);
@@ -547,7 +555,9 @@ test('client essay: 默认最新全文，写下、续写和修订历史均按当
   assert.equal(ui.all('data-essay-version').some((node) => node.props['aria-pressed']), false);
   assert.doesNotMatch(ui.reading(), /当次续写的原文/);
   ui.click('data-essay-version', 0);
+  ui.click('data-tab', 'diary');
   ui.click('data-entry', 'd2');
+  ui.click('data-tab', 'essay');
   ui.click('data-entry', 'e1');
   assert.match(body(), /修订后又补上了晚风/, '重新打开随笔回到最新全文');
   assert.equal(ui.requests.length, 1, '历史阅读不发额外请求');
@@ -558,6 +568,7 @@ test('client essay: 只有首篇也能读原文，历史切换复用阅读滚动
   payload.diary[0].versions = payload.diary[0].versions.slice(0, 1);
   payload.diary[0].text = payload.diary[0].versions[0].text;
   const ui = await mountReader(payload);
+  ui.click('data-tab', 'essay');
   ui.click('data-entry', 'e1');
   assert.equal(ui.all('data-essay-version').length, 1);
   const body = { clientHeight: 400, scrollTop: 0 };
@@ -575,6 +586,7 @@ test('client essay: 只有首篇也能读原文，历史切换复用阅读滚动
 test('client essay: 刷新收短历史或删除随笔后不保留越界正文和幽灵选择', async () => {
   const payload = essayPayload();
   const ui = await mountReader(payload);
+  ui.click('data-tab', 'essay');
   ui.click('data-essay-version', 3);
   payload.diary[0].versions = payload.diary[0].versions.slice(0, 2);
   payload.diary[0].text = '最早记下河堤的风。\n\n第一次追加的是脚步声。';
@@ -585,7 +597,9 @@ test('client essay: 刷新收短历史或删除随笔后不保留越界正文和
   payload.diary.shift();
   ui.click('data-action', 'refresh');
   await ui.settle();
-  assert.match(ui.reading(), /后来那盏灯又亮了/);
+  assert.match(ui.reading(), /这里还没有内容/);
+  assert.match(ui.text(), /水底还没有随笔。/);
+  assert.equal(ui.select('data-tab', 'essay').props['aria-current'], 'page');
   assert.equal(ui.select('data-entry', 'e1'), undefined);
   assert.equal(ui.select('data-action', 'latest-essay'), undefined);
 });
@@ -599,6 +613,7 @@ test('client essay: 读历史时仍二次确认删除整篇随笔，导出沿用
     }
     return { ok: true, status: 200, json: async () => payload };
   });
+  ui.click('data-tab', 'essay');
   ui.click('data-essay-version', 0);
   ui.click('data-action', 'forget');
   assert.equal(ui.requests.length, 1);
@@ -609,7 +624,10 @@ test('client essay: 读历史时仍二次确认删除整篇随笔，导出沿用
   await ui.settle();
   assert.equal(ui.requests[1].options.method, 'POST');
   assert.deepEqual(JSON.parse(ui.requests[1].options.body), { id: 'e1' });
-  assert.deepEqual(ui.entries(), ['d2', 'n1', 'd1']);
+  assert.deepEqual(ui.entries(), []);
+  assert.equal(textOf(ui.select('data-tab', 'diary')), '日记 2');
+  assert.equal(textOf(ui.select('data-tab', 'note')), '随手记 1');
+  assert.equal(textOf(ui.select('data-tab', 'essay')), '水底 0');
   assert.equal(ui.select('data-essay-version', 0), undefined);
 });
 
@@ -617,14 +635,127 @@ test('client essay: 数量只来自可见日记投影，没有随笔时不提示
   const payload = readingPayload();
   payload.count = 999;
   const ui = await mountReader(payload);
-  assert.match(textOf(ui.select('className', 'fy-meta')), /本地存储 · 3 条日记/);
-  assert.equal(textOf(ui.select('data-tab', 'diary')), '日记 3');
-  ui.click('data-type', 'essay');
+  assert.match(textOf(ui.select('className', 'fy-meta')), /本地存储 · 2 条日记/);
+  assert.equal(textOf(ui.select('data-tab', 'diary')), '日记 2');
+  assert.equal(textOf(ui.select('data-tab', 'essay')), '水底 0');
+  ui.click('data-tab', 'essay');
   assert.deepEqual(ui.entries(), []);
-  assert.match(ui.text(), /0 条记录/);
+  assert.match(ui.text(), /0 篇随笔/);
+  assert.match(ui.text(), /水底还没有随笔。/);
+  assert.equal(ui.select('data-filter', 'search').props['aria-label'], '搜索随笔正文或关键词');
   assert.doesNotMatch(ui.text(), /999|隐藏|私密|不可见随笔|保密/);
   assert.equal(ui.select('data-action', 'latest-essay'), undefined);
   assert.equal(ui.all('data-essay-version').length, 0);
+});
+
+test('client reading: 五页签切换不带入搜索、日期或回望状态，重置只恢复当前分类', async () => {
+  const ui = await mountReader(essayPayload());
+  const cases = [
+    ['diary', ['d2', 'd1'], '码头', '2026-01-05', ['d1']],
+    ['note', ['n1'], '带伞', '2026-01-09', ['n1']],
+    ['essay', ['e1'], '晚风', '2026-01-16', ['e1']],
+    ['review', ['r1', 'r2', 'r3'], '雨后的码头', '2026-01-05', ['r1']],
+    ['hand', ['h2', 'h1'], '云', null, ['h1']],
+  ];
+  for (const [tab, entries, query, date, filtered] of cases) {
+    ui.click('data-tab', tab);
+    assert.deepEqual(ui.entries(), entries);
+    for (const key of ['search', 'from', 'to']) assert.equal(ui.select('data-filter', key).props.value, '');
+    assert.equal(ui.all('data-type').length, tab === 'review' ? 5 : 0);
+    ui.input('search', query);
+    if (date) {
+      ui.input('from', date);
+      ui.input('to', date);
+    }
+    assert.deepEqual(ui.entries(), filtered);
+    ui.click('data-action', 'reset-filters');
+    assert.deepEqual(ui.entries(), entries, '重置不混入其他页签内容');
+    ui.input('search', '下一页不能沿用这个搜索');
+    if (date) ui.input('from', '2099-01-01');
+    if (tab === 'review') ui.click('data-type', 'withdrawn');
+  }
+  ui.click('data-tab', 'review');
+  assert.equal(ui.select('data-type', 'all').props['aria-pressed'], true);
+  assert.deepEqual(ui.entries(), ['r1', 'r2', 'r3']);
+  assert.deepEqual(ui.all('data-tab').map((node) => textOf(node)), ['日记 2', '手写笺 2', '随手记 1', '水底 1', '回望 3']);
+});
+
+test('client reading: 跨分类关联进入所属页签，随手记来源返回保留回望筛选和原稿', async () => {
+  const payload = readingPayload();
+  payload.diary[1].link = { id: 'd1', type: 'followup' };
+  payload.reviews[0].versions.forEach((version) => version.ids.push('n1'));
+  const ui = await mountReader(payload);
+  ui.click('data-diary', 'd1');
+  ui.click('data-diary', 'n1');
+  assert.equal(ui.select('data-tab', 'note').props['aria-current'], 'page');
+  assert.deepEqual(ui.entries(), ['n1']);
+  assert.match(ui.reading(), /随手记 \/ 历史原文/);
+  ui.click('data-diary', 'd1');
+  assert.equal(ui.select('data-tab', 'diary').props['aria-current'], 'page');
+  ui.click('data-review', 'r1');
+  ui.input('search', '带伞');
+  ui.input('from', '2026-01-09');
+  ui.input('to', '2026-01-09');
+  ui.click('data-type', 'active');
+  ui.click('data-version', 0);
+  ui.click('data-source', 'n1');
+  assert.equal(ui.select('data-tab', 'note').props['aria-current'], 'page');
+  assert.equal(ui.select('data-filter', 'search').props.value, '');
+  assert.equal(ui.select('data-filter', 'from').props.value, '');
+  ui.click('data-action', 'return-review');
+  assert.equal(ui.select('data-tab', 'review').props['aria-current'], 'page');
+  assert.equal(ui.select('data-filter', 'search').props.value, '带伞');
+  assert.equal(ui.select('data-filter', 'to').props.value, '2026-01-09');
+  assert.equal(ui.select('data-type', 'active').props['aria-pressed'], true);
+  assert.equal(ui.select('data-version', 0).props['aria-pressed'], true);
+});
+
+test('client reading: 随手记删除复用确认与档案刷新，独立计数不影响日记', async () => {
+  const payload = readingPayload();
+  const ui = await mountReader(payload, async (url) => {
+    if (url.endsWith('/forget')) {
+      payload.diary = payload.diary.filter((entry) => entry.id !== 'n1');
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    return { ok: true, status: 200, json: async () => payload };
+  });
+  ui.click('data-tab', 'note');
+  ui.click('data-action', 'forget');
+  assert.equal(ui.requests.length, 1);
+  ui.click('data-tab', 'diary');
+  assert.equal(ui.select('data-action', 'confirm-forget'), undefined, '切页取消待删除确认');
+  ui.click('data-tab', 'note');
+  ui.click('data-action', 'forget');
+  ui.click('data-action', 'confirm-forget');
+  await ui.settle();
+  await ui.settle();
+  assert.deepEqual(JSON.parse(ui.requests[1].options.body), { id: 'n1' });
+  assert.deepEqual(ui.entries(), []);
+  assert.match(ui.text(), /还没有随手记/);
+  assert.equal(ui.select('data-tab', 'note').props['aria-current'], 'page');
+  assert.equal(textOf(ui.select('data-tab', 'note')), '随手记 0');
+  assert.equal(textOf(ui.select('data-tab', 'diary')), '日记 2');
+});
+
+test('client reading: 五页签窄屏详情可返回列表，切页退出详情且保持唯一当前分类', async () => {
+  const ui = await mountReader(essayPayload());
+  for (const [tab, id] of [['diary', 'd1'], ['hand', 'h1'], ['note', 'n1'], ['essay', 'e1'], ['review', 'r1']]) {
+    ui.click('data-tab', tab);
+    assert.ok(ui.select('data-detail', false));
+    assert.equal(ui.all('data-tab').filter((node) => node.props['aria-current'] === 'page').length, 1);
+    ui.click('data-entry', id);
+    assert.ok(ui.select('data-detail', true));
+    ui.click('data-action', 'back-list');
+    assert.ok(ui.select('data-detail', false));
+    assert.equal(ui.select('data-entry', id).props['aria-current'], 'true');
+    ui.click('data-entry', id);
+    ui.select('data-feiyu-reader', true).props.onKeyDown({ key: 'Escape' });
+    ui.render();
+    assert.ok(ui.select('data-detail', false));
+    ui.click('data-entry', id);
+  }
+  assert.match(SRC, /\.fy-nav\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(SRC, /\.fy-nav button\s*\{[^}]*white-space:\s*nowrap/);
 });
 
 test('client reading: 正文、关键词、双边日期共同筛选，空结果和日期倒置可恢复', async () => {
@@ -642,7 +773,7 @@ test('client reading: 正文、关键词、双边日期共同筛选，空结果�
   assert.match(ui.text(), /开始日期应不晚于结束日期/);
   assert.match(ui.text(), /没有找到这段记录/);
   ui.click('data-action', 'reset-filters');
-  assert.equal(ui.entries().length, 3);
+  assert.equal(ui.entries().length, 2);
   assert.equal(ui.select('data-filter', 'search').props.value, '');
   assert.equal(ui.select('data-filter', 'from').props.value, '');
   assert.equal(ui.select('data-filter', 'to').props.value, '');
@@ -662,9 +793,10 @@ test('client reading: 点关键词回到筛选列表；换分类清除前一类�
   assert.deepEqual(ui.entries(), ['h2', 'h1']);
 });
 
-test('client reading: 手记按后端文件倒序展示，无日期、不显示日记删除控件', async () => {
+test('client reading: 手写笺仅改显示名，按后端文件倒序展示，无日期、不显示日记删除控件', async () => {
   const ui = await mountReader();
   ui.click('data-tab', 'hand');
+  assert.equal(textOf(ui.select('data-tab', 'hand')), '手写笺 2');
   assert.deepEqual(ui.entries(), ['h2', 'h1']);
   assert.equal(ui.select('data-filter', 'from').props.disabled, true);
   assert.equal(ui.select('data-filter', 'to').props.disabled, true);
@@ -786,11 +918,11 @@ test('client reading: 手记和回望读取异常不妨碍日记，切页显示�
   payload.reviewsError = true;
   const ui = await mountReader(payload);
   assert.match(ui.reading(), /后来那盏灯又亮了/);
-  assert.match(ui.text(), /手记暂时读不到/);
+  assert.match(ui.text(), /手写笺暂时读不到/);
   assert.match(ui.text(), /回望暂时读不到/);
   ui.click('data-tab', 'hand');
   assert.match(ui.reading(), /暂时读不到这部分/);
-  assert.doesNotMatch(ui.text(), /还没有手记/);
+  assert.doesNotMatch(ui.text(), /还没有手写笺/);
   ui.click('data-tab', 'review');
   assert.match(ui.reading(), /暂时读不到这部分/);
   ui.click('data-tab', 'diary');
@@ -867,7 +999,7 @@ test('client reading: 删除进行中禁重复提交，成功后以宿主刷新�
   complete({ ok: true, status: 200, json: async () => ({ ok: true, removed: true }) });
   await ui.settle();
   await ui.settle();
-  assert.deepEqual(ui.entries(), ['n1', 'd1']);
+  assert.deepEqual(ui.entries(), ['d1']);
   assert.equal(ui.select('data-entry', 'd2'), undefined);
   assert.equal(ui.select('data-review', 'r1'), undefined);
   assert.equal(ui.requests.length, 3, '初读、删除、重新获取服务端状态');
@@ -901,12 +1033,12 @@ test('client reading: 无内容分类为空状态，长正文和 HTML 字符以�
   assert.match(ui.reading(), new RegExp('一段很长的虚构正文'.repeat(80)));
   assert.equal(nodesOf(ui.render()).some((node) => node.type === 'img' || node.props.dangerouslySetInnerHTML), false);
   ui.click('data-tab', 'hand');
-  assert.match(ui.text(), /还没有手记/);
+  assert.match(ui.text(), /还没有手写笺/);
   ui.click('data-tab', 'review');
   assert.match(ui.text(), /还没有回望草稿/);
 });
 
-test('client reading: 503 条日记中切换正文回顶，列表位置不随正文或普通重渲染改变', async () => {
+test('client reading: 502 条日记中切换正文回顶，列表位置不随正文或普通重渲染改变', async () => {
   const payload = readingPayload();
   payload.diary.push(...Array.from({ length: 500 }, (_, index) => ({
     id: `bulk-${index}`, date: '2026-01-10', kind: 'chat', keywords: [],
@@ -914,7 +1046,7 @@ test('client reading: 503 条日记中切换正文回顶，列表位置不随正
   })));
   payload.count = payload.diary.length;
   const ui = await mountReader(payload);
-  assert.equal(ui.entries().length, 503);
+  assert.equal(ui.entries().length, 502);
   let selected = { offsetTop: 0, offsetHeight: 90 };
   const list = { clientHeight: 300, scrollTop: 0, querySelector: () => selected };
   const body = { clientHeight: 400, scrollTop: 0 };
