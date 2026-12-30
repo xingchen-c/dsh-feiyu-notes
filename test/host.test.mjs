@@ -1514,6 +1514,36 @@ test('host: 整理手记跨组追溯未读后续，旧七条原样保留，修�
   });
 });
 
+test('host: 修订旧草稿不能无意丢掉跨月依据，选择放弃时保留旧版本', async () => {
+  await withReviewedGroup(async (h, read) => {
+    const first = reviewTurn(h, '继续整理手记');
+    const [note] = (await first.ok('review')).notes;
+    const [id] = note.ids;
+    const query = { id, query: '蓝皮书' };
+    const [later] = (await first.ok('trace', query)).related;
+    const args = { group: 1, key: note.key, kind: '感想', ids: [id, later.id], text: '后来还了蓝皮书。' };
+    await first.ok('revise', args);
+    first.end();
+
+    const turn = reviewTurn(h, '继续整理手记');
+    const [old] = (await turn.ok('review')).notes;
+    const before = await read();
+    const edit = { ...args, key: old.key, ids: [id], text: '后来还了蓝皮书，我记得。' };
+    const missing = await turn.call('revise', edit);
+    assert.equal(missing.ok, false);
+    assert.match(missing.text, /2025-07-08 d_book_20/);
+    assert.equal((await turn.call('revise', { ...edit, dropIds: [id] })).ok, false);
+    assert.equal((await turn.call('revise', { ...edit, ids: old.ids })).ok, false);
+    assert.deepEqual(await read(), before);
+    await turn.ok('trace', query);
+    await turn.ok('revise', { ...edit, ids: old.ids });
+    const [updated] = (await turn.ok('review')).notes;
+    await turn.ok('revise', { ...edit, key: updated.key, dropIds: [later.id], text: '我只记下那张借书卡。' });
+    const versions = (await read()).groups[0].drafts[0].revisions;
+    assert.deepEqual(versions.map(v => v.ids), [old.ids, old.ids, [id]]);
+  });
+});
+
 test('host: 整理手记只允许已读组补记或撤回；过期版本、密钥和越界依据不写入', async () => {
   await withReviewedGroup(async (h, read, original) => {
     const turn = reviewTurn(h, '继续整理手记');
@@ -1691,6 +1721,80 @@ test('host: 整理手记按时间锁定20条，三遍跨重启续跑，完成后
     assert.equal(fresh.requests.length, 0);
     const pack = await service.exportPack(path.join(home, 'export.dshpack'));
     assert.equal((await readFile(pack)).includes('review/progress.json'), false);
+  }, { seed });
+});
+
+test('host: 连续整理手记每轮最多三组，不抢开下一组，跨组仍可回看和修订', async () => {
+  const seed = makeSeed();
+  seed.diary = Array.from({ length: 81 }, (_, i) => normalizeDiaryEntry({
+    id: `d_${i}`, created_at: NOW - (81 - i) * 1000, text: `第${i}页有一枚书签。`, session: 'book',
+  }));
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const turn = reviewTurn(h, '连续整理手记\n按顺序读。');
+    assert.equal((await turn.ok('review_status')).group, 0);
+    let saved;
+    for (let group = 1; group <= 3; group++) {
+      for (const stage of ['重温', '串联', '沉淀']) {
+        const page = await turn.ok('review');
+        assert.equal(page.group, group);
+        assert.equal(page.rows[0].id, `d_${(group - 1) * 20}`);
+        assert.equal(page.stage, stage);
+        assert.equal((await turn.ok('review')).token, page.token);
+        const items = group === 1 && stage === '重温' ? [{ kind: '瞬间', ids: ['d_0'], text: '书签是蓝的。' }] : [];
+        saved = await turn.ok('reflect', { token: page.token, items });
+        assert.equal(Boolean(saved.next), group < 3 && stage === '沉淀');
+      }
+      assert.equal((await turn.ok('review_status')).group, group);
+      assert.equal((await turn.call('review', { group: group + 1 })).ok, false);
+      const back = await turn.ok('review', { group: 1 });
+      assert.equal(back.reading, 1);
+      if (group === 2) await turn.ok('revise', { group: 1, key: back.notes[0].key,
+        kind: '关联', ids: ['d_0', 'd_20'], text: '又看到了同样的蓝书签。' });
+    }
+    assert.match(saved.stage, /停下/);
+    assert.equal(saved.remaining, 21);
+    assert.equal((await turn.ok('review')).group, 3);
+    turn.end();
+    assert.equal((await turn.call('review')).ok, false);
+    const next = reviewTurn(h, '连续整理手记');
+    assert.equal((await next.ok('review')).group, 4);
+    assert.equal((await next.ok('review', { group: 1 })).notes[0].version, 2);
+    for (let pass = 0; pass < 6; pass++) {
+      const page = await next.ok('review');
+      saved = await next.ok('reflect', { token: page.token, items: [] });
+    }
+    assert.equal(saved.group, 5);
+    assert.equal(saved.count, 1);
+    assert.equal(saved.next, undefined);
+    assert.equal(saved.overview.ready, true);
+    assert.equal((await next.ok('review')).group, 5);
+    assert.equal(h.requests.length, 0);
+  }, { seed });
+});
+
+test('host: 连续整理手记中断重启，未完成组占一个名额，旧口令不继承额度', async () => {
+  const seed = makeSeed();
+  seed.diary = Array.from({ length: 61 }, (_, i) => normalizeDiaryEntry({
+    id: `d_${i}`, created_at: NOW - (61 - i) * 1000, text: `书店里第${i}排书。`, session: 'shop',
+  }));
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const start = reviewTurn(h, '连续整理手记');
+    const first = await start.ok('review');
+    await start.ok('reflect', { token: first.token, items: [] });
+    start.end();
+    const fresh = await seededHarness(home);
+    const turn = reviewTurn(fresh, '连续整理手记');
+    assert.equal((await turn.ok('review')).stage, '串联');
+    for (let pass = 0; pass < 8; pass++) {
+      const page = await turn.ok('review');
+      await turn.ok('reflect', { token: page.token, items: [] });
+    }
+    assert.equal((await turn.ok('review')).group, 3);
+    turn.end();
+    assert.equal((await reviewTurn(fresh, '继续整理手记').ok('review')).group, 3);
+    assert.equal((await reviewTurn(fresh, '整理下一组手记').ok('review')).group, 4);
   }, { seed });
 });
 

@@ -41,4 +41,4 @@
  */
 export const SUPPRESS_RE = /别记|不要记|别存|不用记|忘掉这个|删除记忆/;
 
-export const REVIEW_COMMANDS = ['开始整理手记', '继续整理手记', '查看整理进度', '整理下一组手记', '全局回顾手记'];
+export const REVIEW_COMMANDS = ['开始整理手记', '继续整理手记', '查看整理进度', '整理下一组手记', '连续整理手记', '全局回顾手记'];

@@ -133,7 +133,7 @@ test('同窗多个命中、同会话其他时间重复原话或仅关键词相�
 });
 
 test('插件整理命令及 surface 替换/转引消息不能成为依据', async () => {
-  for (const text of ['开始整理手记', '继续整理手记', '查看整理进度', '整理下一组手记', '全局回顾手记']) {
+  for (const text of ['开始整理手记', '继续整理手记', '查看整理进度', '整理下一组手记', '连续整理手记', '全局回顾手记']) {
     const l = log(); l.start(1); l.user(`${text}，${QUOTE}`); l.end(1);
     assert.deepEqual(await traceDiary(store(l.events), diary()), []);
   }
