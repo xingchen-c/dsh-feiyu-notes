@@ -16,7 +16,7 @@ export function draftKey(group, draft) {
 }
 
 // 只能核对明确的日历日期，不能把同一天发生的事当作因果证明。
-function missingDate(text, dates) {
+export function missingDate(text, dates) {
   const pattern = /(?<!\d)(?:(\d{4})[-年])?(\d{1,2})(?:\s*月(?:\s*(\d{1,2})\s*[日号])?|-(\d{2})(?!\d))/g;
   for (const [label, year, month, cnDay, isoDay] of text.matchAll(pattern)) {
     const day = cnDay ?? isoDay;

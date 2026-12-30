@@ -50,12 +50,18 @@ function makeStubReact() {
         },
       ];
     },
-    useEffect(fn) {
-      // 只跑副作用，**不执行返回的 cleanup**。
-      // 第一版把 cleanup 也立刻跑了 —— 而组件里的 cleanup 会把 alive 置 false，
-      // 于是 fetch 回来时状态被丢弃，所有渲染测试都停在首帧。
-      // 真实 React 只在组件卸载或依赖变化时才跑 cleanup。
-      fn();
+    useRef(init) {
+      const i = cursor++;
+      if (!(i in hooks)) hooks[i] = { current: init };
+      return hooks[i];
+    },
+    useEffect(fn, deps) {
+      const i = cursor++;
+      const previous = hooks[i];
+      if (!previous || !deps || deps.some((value, index) => !Object.is(value, previous.deps[index]))) {
+        previous?.cleanup?.();
+        hooks[i] = { deps, cleanup: fn(), effect: true };
+      }
     },
     /** 每次渲染前调用：只把游标归零，**保留槽位里的状态** */
     beginRender() {
@@ -63,6 +69,7 @@ function makeStubReact() {
     },
     /** 换一棵全新的组件树时用：连状态一起清掉 */
     reset() {
+      for (const hook of hooks) if (hook?.effect) hook.cleanup?.();
       hooks = [];
       cursor = 0;
     },
@@ -234,7 +241,7 @@ test('client: 数据没到之前显示"翻档案…"，不白屏', () => {
   assert.match(textOf(tree), /翻档案/);
 });
 
-test('client: 拿到数据后只渲染日记 —— 印象和词表都下线了', async () => {
+test('client: 日记和关系事实可读，印象和词表不显示', async () => {
   const payload = {
     ok: true,
     ready: true,
@@ -348,4 +355,499 @@ test('client: 只依赖主题 token 上色，不写死颜色', () => {
   const colors = SRC.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [];
   assert.deepEqual(colors, [], `写死颜色会在浅色/深色切换时翻车：${colors.join(', ')}`);
   assert.ok(/--dsw-alias-/.test(SRC), '要用主题 token');
+});
+
+/* ───────────────── 阅读界面：虚构数据，直接触发真实组件事件 ───────────────── */
+
+function readingPayload() {
+  return {
+    ok: true, ready: true, degraded: false, count: 3,
+    facts: { days: 12, nickname: '' },
+    diary: [
+      { id: 'd2', date: '2026-01-12', text: '后来那盏灯又亮了。\n\n我们沿着码头走回去。', kind: 'win', keywords: ['码头', '灯'], link: { id: 'd1', type: 'followup' } },
+      { id: 'n1', date: '2026-01-09', text: '随手写下：明天带伞。', kind: 'note', keywords: ['带伞'] },
+      { id: 'd1', date: '2026-01-05', text: '雨后的码头很安静。\n\n我记下了一盏没亮的灯。', kind: 'failure', keywords: ['码头'] },
+    ],
+    handNotes: [
+      { id: 'h2', text: '新写的一张短笺。\n留到明天读。' },
+      { id: 'h1', text: '旧纸上画着一朵云。' },
+    ],
+    reviews: [
+      { id: 'r1', group: 1, status: 'active', versions: [
+        { kind: '感想', stage: '重温', ids: ['d1'], text: '原来只是等一盏灯。\n\n当时还没下文。' },
+        { kind: '关联', stage: '串联', ids: ['d1', 'd2'], text: '后来再看那盏灯。\n\n雨停以后有了下文。' },
+      ] },
+      { id: 'r2', group: 0, status: 'needsReview', versions: [
+        { kind: '疑问', stage: '全局沉淀', ids: ['d2', 'missing'], text: '全局回顾的草稿等待核对。' },
+      ] },
+      { id: 'r3', group: 2, status: 'withdrawn', versions: [
+        { kind: '感想', stage: '沉淀', ids: ['d1'], text: '我曾经猜得太快。' },
+        { kind: '撤回', stage: '沉淀', ids: [], text: '撤回：那只是一次偶然。' },
+      ] },
+    ],
+    diagnostics: { lastRecord: 'judge_skip', tasks: {}, summary: null },
+  };
+}
+
+function nodesOf(node, out = []) {
+  if (node === null || node === undefined || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    node.forEach((child) => nodesOf(child, out));
+  } else if (typeof node.type === 'function') {
+    nodesOf(node.type(node.props ?? {}), out);
+  } else {
+    out.push(node);
+    (node.children || []).forEach((child) => nodesOf(child, out));
+  }
+  return out;
+}
+
+async function mountReader(payload = readingPayload(), handler) {
+  const react = makeStubReact();
+  const requests = [];
+  const { plugin } = loadClient({ react, fetchImpl: (url, options) => {
+    requests.push({ url, options });
+    return handler ? handler(url, options) : Promise.resolve({ ok: true, status: 200, json: async () => payload });
+  } });
+  const { ctx, registered } = makeSlotCtx();
+  plugin.apply(ctx);
+  const panel = registered.find((entry) => entry.def.name === 'main');
+  let tree;
+  const render = () => { react.beginRender(); tree = panel.component({}); return tree; };
+  const settle = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); return render(); };
+  const select = (attribute, value) => nodesOf(tree).find((node) => node.props[attribute] === value);
+  const reader = {
+    render, settle, requests, select,
+    all: (attribute) => nodesOf(tree).filter((node) => attribute in node.props),
+    text: () => textOf(tree),
+    entries: () => nodesOf(tree).filter((node) => 'data-entry' in node.props).map((node) => node.props['data-entry']),
+    reading: () => textOf(select('aria-label', '阅读正文')),
+    click(attribute, value) {
+      const node = select(attribute, value);
+      assert.ok(node, `应存在 ${attribute}=${value}`);
+      assert.ok(!node.props.disabled, `控件 ${attribute}=${value} 不应禁用`);
+      node.props.onClick();
+      return render();
+    },
+    input(key, value) {
+      const node = select('data-filter', key);
+      assert.ok(node);
+      assert.ok(!node.props.disabled, '禁用的筛选不能被输入');
+      node.props.onChange({ target: { value } });
+      return render();
+    },
+  };
+  render();
+  await settle();
+  return reader;
+}
+
+test('client reading: 三种阅读分类来自真实状态，标题从正文提炼，不捏造标题或原话', async () => {
+  const ui = await mountReader();
+  assert.equal(ui.requests.length, 1, '重渲染不重复请求状态');
+  assert.deepEqual(ui.entries(), ['d2', 'n1', 'd1']);
+  assert.match(ui.reading(), /后来那盏灯又亮了/);
+  assert.match(ui.reading(), /2026 年 1 月 12 日/);
+  assert.match(ui.reading(), /我们沿着码头走回去/);
+  assert.doesNotMatch(ui.text(), /再听它响一次|等他说完的那一会儿|当时的原话片段/);
+  assert.ok(ui.select('data-reading-title', true).children.includes('后来那盏灯又亮了'));
+  assert.equal(ui.select('data-action', 'export').props.href, '/feiyu-notes/export');
+  assert.equal(ui.select('data-action', 'export').props.download, '');
+  assert.match(ui.text(), /不含手写手记和回望草稿/);
+});
+
+test('client reading: 日记筛选包含所有非 note 类型，随手记只包含 note', async () => {
+  const payload = readingPayload();
+  payload.diary.push(...['chat', 'disclosure', 'grievance'].map((kind) => ({
+    id: kind, kind, date: '2026-01-06', keywords: [], text: `虚构的 ${kind} 记录。`,
+  })));
+  const ui = await mountReader(payload);
+  ui.click('data-type', 'diary');
+  assert.deepEqual(ui.entries(), ['d2', 'd1', 'chat', 'disclosure', 'grievance']);
+  ui.click('data-type', 'note');
+  assert.deepEqual(ui.entries(), ['n1']);
+  assert.match(ui.reading(), /历史随手记，保留原文/);
+  ui.click('data-type', 'all');
+  assert.equal(ui.entries().length, 6);
+});
+
+test('client reading: 正文、关键词、双边日期共同筛选，空结果和日期倒置可恢复', async () => {
+  const payload = readingPayload();
+  payload.diary[0].keywords.push('不会出现在正文里的词');
+  const ui = await mountReader(payload);
+  ui.input('search', '不会出现在正文里的词');
+  assert.deepEqual(ui.entries(), ['d2']);
+  ui.input('search', '码头');
+  ui.input('from', '2026-01-05');
+  ui.input('to', '2026-01-05');
+  assert.deepEqual(ui.entries(), ['d1'], '日期边界包含当天');
+  ui.input('from', '2026-01-15');
+  assert.deepEqual(ui.entries(), []);
+  assert.match(ui.text(), /开始日期应不晚于结束日期/);
+  assert.match(ui.text(), /没有找到这段记录/);
+  ui.click('data-action', 'reset-filters');
+  assert.equal(ui.entries().length, 3);
+  assert.equal(ui.select('data-filter', 'search').props.value, '');
+  assert.equal(ui.select('data-filter', 'from').props.value, '');
+  assert.equal(ui.select('data-filter', 'to').props.value, '');
+});
+
+test('client reading: 点关键词回到筛选列表；换分类清除前一类的筛选', async () => {
+  const ui = await mountReader();
+  ui.click('data-entry', 'd2');
+  ui.input('from', '2026-01-12');
+  ui.click('data-keyword', '码头');
+  assert.equal(ui.select('data-detail', false).props.className, 'fy-shell');
+  assert.equal(ui.select('data-filter', 'search').props.value, '码头');
+  assert.equal(ui.select('data-filter', 'from').props.value, '');
+  assert.deepEqual(ui.entries(), ['d2', 'd1']);
+  ui.click('data-tab', 'hand');
+  assert.equal(ui.select('data-filter', 'search').props.value, '');
+  assert.deepEqual(ui.entries(), ['h2', 'h1']);
+});
+
+test('client reading: 手记按后端文件倒序展示，无日期、不显示日记删除控件', async () => {
+  const ui = await mountReader();
+  ui.click('data-tab', 'hand');
+  assert.deepEqual(ui.entries(), ['h2', 'h1']);
+  assert.equal(ui.select('data-filter', 'from').props.disabled, true);
+  assert.equal(ui.select('data-filter', 'to').props.disabled, true);
+  assert.match(ui.reading(), /未注明日期/);
+  assert.match(ui.reading(), /来自 手记.md/);
+  assert.match(ui.reading(), /新写的一张短笺/);
+  assert.equal(ui.select('data-action', 'forget'), undefined);
+  ui.input('search', '云');
+  assert.deepEqual(ui.entries(), ['h1']);
+  assert.match(ui.reading(), /旧纸上画着一朵云/);
+});
+
+test('client reading: 日记正反向关联与后来回望可直接打开', async () => {
+  const ui = await mountReader();
+  assert.ok(ui.select('data-diary', 'd1'), '后续篇能回原篇');
+  ui.click('data-diary', 'd1');
+  assert.match(ui.reading(), /后来的日记/);
+  assert.ok(ui.select('data-diary', 'd2'), '原篇能读后续');
+  assert.ok(ui.select('data-review', 'r1'));
+  assert.ok(ui.select('data-review', 'r3'), '旧版引用过原篇的已撤回回望仍能找到');
+  ui.click('data-review', 'r1');
+  assert.match(ui.reading(), /后来再看那盏灯/);
+  assert.match(ui.reading(), /修订历史/);
+});
+
+test('client reading: 更正和缺失关联不混淆，来源缺失不会抛错', async () => {
+  const payload = readingPayload();
+  payload.diary[0].link.type = 'correction';
+  const ui = await mountReader(payload);
+  assert.match(ui.reading(), /更正了这篇/);
+  ui.click('data-diary', 'd1');
+  assert.match(ui.reading(), /后来更正/);
+  payload.diary[2].link = { id: 'absent', type: 'followup' };
+  ui.render();
+  assert.match(ui.reading(), /关联日记已不可用/);
+  ui.click('data-tab', 'review');
+  ui.click('data-entry', 'r2');
+  assert.match(ui.reading(), /来源日记已不可用/);
+  assert.equal(ui.select('data-source', 'missing'), undefined);
+});
+
+test('client reading: 阅读原稿与最新修订时，正文与引用来源同时切换', async () => {
+  const ui = await mountReader();
+  ui.click('data-tab', 'review');
+  assert.match(ui.reading(), /后来再看那盏灯/);
+  assert.ok(ui.select('data-source', 'd2'));
+  ui.click('data-version', 0);
+  assert.match(ui.reading(), /原来只是等一盏灯/);
+  assert.match(ui.reading(), /正在阅读旧版本/);
+  assert.equal(ui.select('data-source', 'd2'), undefined);
+  assert.equal(ui.select('data-version', 0).props['aria-pressed'], true);
+  ui.click('data-history-version', 1);
+  assert.match(ui.reading(), /后来再看那盏灯/);
+  assert.doesNotMatch(ui.reading(), /正在阅读旧版本/);
+  assert.equal(ui.select('data-version', 1).props['aria-pressed'], true);
+});
+
+test('client reading: 回望来源往返保留筛选与原稿位置，来源正文参与关键词和日期筛选', async () => {
+  const ui = await mountReader();
+  ui.click('data-tab', 'review');
+  ui.input('search', '雨后的码头');
+  ui.input('from', '2026-01-05');
+  ui.input('to', '2026-01-05');
+  assert.deepEqual(ui.entries(), ['r1']);
+  ui.click('data-version', 0);
+  ui.click('data-source', 'd1');
+  assert.match(ui.reading(), /雨后的码头很安静/);
+  assert.ok(ui.select('data-action', 'return-review'));
+  assert.equal(ui.select('data-tab', 'diary').props['aria-current'], 'page');
+  ui.click('data-action', 'return-review');
+  assert.equal(ui.select('data-tab', 'review').props['aria-current'], 'page');
+  assert.match(ui.reading(), /原来只是等一盏灯/);
+  assert.equal(ui.select('data-version', 0).props['aria-pressed'], true);
+  assert.equal(ui.select('data-filter', 'search').props.value, '雨后的码头');
+  assert.equal(ui.select('data-filter', 'to').props.value, '2026-01-05');
+});
+
+test('client reading: 待复核、撤回、全局回顾有明确状态，撤回仍可读原稿', async () => {
+  const ui = await mountReader();
+  ui.click('data-tab', 'review');
+  ui.click('data-type', 'needsReview');
+  assert.deepEqual(ui.entries(), ['r2']);
+  assert.match(ui.reading(), /全局回顾/);
+  assert.doesNotMatch(ui.reading(), /第 0 组/);
+  assert.match(ui.reading(), /旧稿待复核/);
+  ui.click('data-type', 'withdrawn');
+  assert.deepEqual(ui.entries(), ['r3']);
+  assert.match(ui.reading(), /这条回望已撤回/);
+  assert.match(ui.reading(), /撤回：那只是一次偶然/);
+  ui.click('data-version', 0);
+  assert.match(ui.reading(), /我曾经猜得太快/);
+  assert.equal(ui.select('data-action', 'forget'), undefined);
+});
+
+test('client reading: 窄面板有详情、返回列表和 Escape，焦点目标随导航变化', async () => {
+  const ui = await mountReader();
+  ui.click('data-entry', 'd1');
+  assert.ok(ui.select('data-detail', true));
+  let focused = 0;
+  ui.select('data-reading-title', true).props.ref({ focus() { focused++; } });
+  assert.equal(focused, 1);
+  ui.click('data-action', 'back-list');
+  assert.ok(ui.select('data-detail', false));
+  ui.select('data-entry', 'd1').props.ref({ focus() { focused++; } });
+  assert.equal(focused, 2);
+  ui.click('data-entry', 'd2');
+  ui.select('data-feiyu-reader', true).props.onKeyDown({ key: 'Escape' });
+  ui.render();
+  assert.ok(ui.select('data-detail', false));
+  assert.match(SRC, /@container\(max-width:680px\)/);
+  assert.match(SRC, /prefers-reduced-motion:no-preference/);
+});
+
+test('client reading: 手记和回望读取异常不妨碍日记，切页显示读取失败而非空档案', async () => {
+  const payload = readingPayload();
+  payload.handNotes = [];
+  payload.reviews = [];
+  payload.handNotesError = true;
+  payload.reviewsError = true;
+  const ui = await mountReader(payload);
+  assert.match(ui.reading(), /后来那盏灯又亮了/);
+  assert.match(ui.text(), /手记暂时读不到/);
+  assert.match(ui.text(), /回望暂时读不到/);
+  ui.click('data-tab', 'hand');
+  assert.match(ui.reading(), /暂时读不到这部分/);
+  assert.doesNotMatch(ui.text(), /还没有手记/);
+  ui.click('data-tab', 'review');
+  assert.match(ui.reading(), /暂时读不到这部分/);
+  ui.click('data-tab', 'diary');
+  assert.match(ui.reading(), /后来那盏灯又亮了/);
+});
+
+test('client reading: 刷新失败保留已读内容，恢复后保留有效选择并刷新真实正文', async () => {
+  const payload = readingPayload();
+  let offline = false;
+  const ui = await mountReader(payload, async () => ({ ok: !offline, status: offline ? 503 : 200, json: async () => payload }));
+  ui.click('data-entry', 'd1');
+  offline = true;
+  ui.click('data-action', 'refresh');
+  await ui.settle();
+  assert.match(ui.text(), /读不到档案：HTTP 503/);
+  assert.match(ui.reading(), /雨后的码头很安静/);
+  offline = false;
+  payload.diary[2].text = '刷新后出现的真实正文。';
+  ui.click('data-action', 'refresh');
+  await ui.settle();
+  assert.match(ui.reading(), /刷新后出现的真实正文/);
+  assert.doesNotMatch(ui.text(), /读不到档案/);
+  assert.equal(ui.requests.length, 3);
+});
+
+test('client reading: 刷新后版本缩短或条目删除，不保留越界版本和幽灵选中项', async () => {
+  const payload = readingPayload();
+  const ui = await mountReader(payload);
+  ui.click('data-tab', 'review');
+  ui.click('data-version', 1);
+  payload.reviews[0].versions.pop();
+  ui.click('data-action', 'refresh');
+  await ui.settle();
+  assert.match(ui.reading(), /原来只是等一盏灯/);
+  payload.reviews.shift();
+  ui.click('data-action', 'refresh');
+  await ui.settle();
+  assert.match(ui.reading(), /全局回顾/);
+  assert.equal(ui.select('data-entry', 'r1'), undefined);
+});
+
+test('client reading: 删除需要二次确认，切换记录取消确认，写入失败原文仍在', async () => {
+  const payload = readingPayload();
+  const ui = await mountReader(payload, async (url) => url.endsWith('/forget')
+    ? { ok: false, status: 500, json: async () => ({ error: '虚构写入失败' }) }
+    : { ok: true, status: 200, json: async () => payload });
+  ui.click('data-action', 'forget');
+  assert.equal(ui.requests.length, 1, '第一次点击不得发删除请求');
+  assert.ok(ui.select('data-action', 'confirm-forget'));
+  ui.click('data-entry', 'd1');
+  assert.equal(ui.select('data-action', 'confirm-forget'), undefined);
+  ui.click('data-action', 'forget');
+  ui.click('data-action', 'confirm-forget');
+  await ui.settle();
+  assert.match(ui.text(), /删不掉：虚构写入失败/);
+  assert.match(ui.reading(), /雨后的码头很安静/);
+  assert.ok(ui.select('data-entry', 'd1'));
+  assert.equal(ui.requests[1].options.method, 'POST');
+  assert.deepEqual(JSON.parse(ui.requests[1].options.body), { id: 'd1' });
+  assert.ok(ui.select('data-action', 'confirm-forget'), '失败后允许重试');
+});
+
+test('client reading: 删除进行中禁重复提交，成功后以宿主刷新结果更新正文与回望', async () => {
+  let payload = readingPayload();
+  let complete;
+  const ui = await mountReader(payload, (url) => url.endsWith('/forget')
+    ? new Promise((resolve) => { complete = resolve; })
+    : Promise.resolve({ ok: true, status: 200, json: async () => payload }));
+  ui.click('data-action', 'forget');
+  ui.click('data-action', 'confirm-forget');
+  assert.equal(ui.select('data-action', 'confirm-forget').props.disabled, true);
+  assert.equal(ui.select('data-action', 'refresh').props.disabled, true);
+  payload = { ...payload, count: 2, diary: payload.diary.filter((entry) => entry.id !== 'd2'), reviews: [] };
+  complete({ ok: true, status: 200, json: async () => ({ ok: true, removed: true }) });
+  await ui.settle();
+  await ui.settle();
+  assert.deepEqual(ui.entries(), ['n1', 'd1']);
+  assert.equal(ui.select('data-entry', 'd2'), undefined);
+  assert.equal(ui.select('data-review', 'r1'), undefined);
+  assert.equal(ui.requests.length, 3, '初读、删除、重新获取服务端状态');
+});
+
+test('client reading: 删除非 JSON 错误仍明确报 HTTP 状态，只读态禁删除而保留导出诊断', async () => {
+  const payload = readingPayload();
+  const ui = await mountReader(payload, async (url) => url.endsWith('/forget')
+    ? { ok: false, status: 502, json: async () => { throw new SyntaxError('虚构代理响应'); } }
+    : { ok: true, status: 200, json: async () => payload });
+  ui.click('data-action', 'forget');
+  ui.click('data-action', 'confirm-forget');
+  await ui.settle();
+  assert.match(ui.text(), /删不掉：HTTP 502/);
+  payload.degraded = true;
+  ui.click('data-action', 'refresh');
+  await ui.settle();
+  assert.equal(ui.select('data-action', 'confirm-forget').props.disabled, true);
+  assert.match(ui.text(), /档案处于只读状态/);
+  assert.ok(ui.select('data-action', 'export'));
+  assert.match(textOf(ui.select('data-action', 'diagnostics')), /judge_skip/);
+});
+
+test('client reading: 无内容分类为空状态，长正文和 HTML 字符以文本节点保留', async () => {
+  const payload = readingPayload();
+  payload.handNotes = [];
+  payload.reviews = [];
+  payload.diary[0].text = '<img onerror="虚构字符">\n\n' + '一段很长的虚构正文'.repeat(80);
+  const ui = await mountReader(payload);
+  assert.match(ui.reading(), /<img onerror="虚构字符">/);
+  assert.match(ui.reading(), new RegExp('一段很长的虚构正文'.repeat(80)));
+  assert.equal(nodesOf(ui.render()).some((node) => node.type === 'img' || node.props.dangerouslySetInnerHTML), false);
+  ui.click('data-tab', 'hand');
+  assert.match(ui.text(), /还没有手记/);
+  ui.click('data-tab', 'review');
+  assert.match(ui.text(), /还没有回望草稿/);
+});
+
+test('client reading: 503 条日记中切换正文回顶，列表位置不随正文或普通重渲染改变', async () => {
+  const payload = readingPayload();
+  payload.diary.push(...Array.from({ length: 500 }, (_, index) => ({
+    id: `bulk-${index}`, date: '2026-01-10', kind: 'chat', keywords: [],
+    text: `虚构日记第 ${index} 篇。\n\n${'这是用于滚动验证的虚构段落。\n\n'.repeat(25)}`,
+  })));
+  payload.count = payload.diary.length;
+  const ui = await mountReader(payload);
+  assert.equal(ui.entries().length, 503);
+  let selected = { offsetTop: 0, offsetHeight: 90 };
+  const list = { clientHeight: 300, scrollTop: 0, querySelector: () => selected };
+  const body = { clientHeight: 400, scrollTop: 0 };
+  ui.select('data-scroll', 'list').props.ref(list);
+  ui.select('data-scroll', 'reading').props.ref(body);
+  list.scrollTop = 18000;
+  ui.select('data-scroll', 'list').props.onScroll({ currentTarget: list });
+  selected = { offsetTop: 18020, offsetHeight: 90 };
+  body.scrollTop = 900;
+  ui.click('data-entry', 'bulk-430');
+  ui.select('data-scroll', 'list').props.ref(list);
+  ui.select('data-scroll', 'reading').props.ref(body);
+  assert.equal(list.scrollTop, 18000);
+  assert.equal(body.scrollTop, 0);
+
+  body.scrollTop = 800;
+  list.scrollTop = 18400;
+  ui.select('data-scroll', 'list').props.onScroll({ currentTarget: list });
+  ui.render();
+  ui.select('data-scroll', 'list').props.ref(list);
+  ui.select('data-scroll', 'reading').props.ref(body);
+  assert.equal(list.scrollTop, 18400, '普通重渲染不把列表拉回旧选中条目');
+  assert.equal(body.scrollTop, 800, '普通重渲染不清空阅读进度');
+
+  selected = { offsetTop: 18420, offsetHeight: 90 };
+  ui.click('data-entry', 'bulk-431');
+  ui.select('data-scroll', 'list').props.ref(list);
+  ui.select('data-scroll', 'reading').props.ref(body);
+  assert.equal(list.scrollTop, 18400);
+  assert.equal(body.scrollTop, 0);
+  ui.input('search', '虚构日记第 499 篇');
+  selected = { offsetTop: 6, offsetHeight: 90 };
+  ui.select('data-scroll', 'list').props.ref(list);
+  assert.deepEqual(ui.entries(), ['bulk-499']);
+  assert.equal(list.scrollTop, 0, '筛选后从可见结果开始');
+});
+
+test('client reading: 窄屏隐藏不丢列表位置，返回后原条目可见，返回栏不随正文滚动', async () => {
+  const ui = await mountReader();
+  let selected = { offsetTop: 0, offsetHeight: 90 };
+  const list = { clientHeight: 240, scrollTop: 0, querySelector: () => selected };
+  ui.select('data-scroll', 'list').props.ref(list);
+  list.scrollTop = 12000;
+  ui.select('data-scroll', 'list').props.onScroll({ currentTarget: list });
+  selected = { offsetTop: 12030, offsetHeight: 90 };
+  ui.click('data-entry', 'd1');
+  const reading = ui.select('aria-label', '阅读正文');
+  assert.ok(nodesOf(reading.children[0]).some((node) => node.props['data-action'] === 'back-list'));
+  assert.equal(nodesOf(ui.select('data-scroll', 'reading')).some((node) => node.props['data-action'] === 'back-list'), false);
+  list.clientHeight = 0;
+  list.scrollTop = 0;
+  ui.select('data-scroll', 'list').props.onScroll({ currentTarget: list });
+  ui.select('data-scroll', 'list').props.ref(list);
+  ui.click('data-action', 'back-list');
+  list.clientHeight = 240;
+  ui.select('data-scroll', 'list').props.ref(list);
+  assert.equal(list.scrollTop, 12000);
+  assert.ok(selected.offsetTop >= list.scrollTop);
+  assert.ok(selected.offsetTop + selected.offsetHeight <= list.scrollTop + list.clientHeight);
+  let focused = false;
+  ui.select('data-entry', 'd1').props.ref({ focus(options) { focused = options.preventScroll; } });
+  assert.equal(focused, true, '焦点归还不滚动宿主或覆盖恢复位置');
+});
+
+test('client reading: 从回望到来源再返回，恢复回望列表的原滚动位置', async () => {
+  const ui = await mountReader();
+  ui.click('data-tab', 'review');
+  const list = { clientHeight: 240, scrollTop: 0, querySelector: () => ({ offsetTop: 120, offsetHeight: 80 }) };
+  ui.select('data-scroll', 'list').props.ref(list);
+  list.scrollTop = 100;
+  ui.select('data-scroll', 'list').props.onScroll({ currentTarget: list });
+  ui.click('data-source', 'd1');
+  ui.select('data-scroll', 'list').props.ref(list);
+  ui.click('data-action', 'return-review');
+  ui.select('data-scroll', 'list').props.ref(list);
+  assert.equal(list.scrollTop, 100);
+  assert.equal(ui.select('data-tab', 'review').props['aria-current'], 'page');
+});
+
+test('client reading: 原话仅在契约有 quote 时提供默认折叠的原文片段', async () => {
+  const payload = readingPayload();
+  payload.diary[0].quote = '我们沿着码头走回去。';
+  const ui = await mountReader(payload);
+  const quote = ui.select('data-action', 'quote');
+  assert.equal(quote.type, 'details');
+  assert.notEqual(quote.props.open, true, '默认折叠');
+  assert.match(textOf(quote), /当时的原话片段/);
+  assert.equal(nodesOf(quote).find((node) => node.type === 'blockquote').children[0], payload.diary[0].quote);
+  ui.click('data-entry', 'd1');
+  assert.equal(ui.select('data-action', 'quote'), undefined);
+  assert.doesNotMatch(ui.reading(), /当时的原话片段/);
 });

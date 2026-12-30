@@ -1,453 +1,580 @@
-/**
- * 肥鱼日记 · 客户端半边（手写 bundle）
- *
- * ─────────────────────────────────────────────────────────────
- * 这个文件**没有经过任何打包器**，也没有任何 npm 依赖。它是故意的。
- *
- * DSH 的浏览器插件契约只有三条（都是端到端侦察出来的，别自己发明）：
- *
- *   1. 文件必须调用 `window.__ModuleLoader__.load({ id, factory })`。
- *      "执行 bundle 只注册工厂；模块副作用在物化时才跑" —— 所以整个
- *      插件体都待在 factory 闭包里。
- *   2. `id` **必须等于包名**（这里是 `feiyu-notes`）。浏览器模块身份
- *      就是解析出来的包名；两个来源解析到同一个包名会让组合直接失败。
- *   3. `factory(require)` 返回一个 Cordis 插件：`{ name, inject, apply }`。
- *
- * `require` 能解析的只有外壳那张**冻结的模块表**（PLATFORM_MODULES：
- * React、Cordis 和静态 UI 库）。我们只 require `react`，所以
- * `dsh.client.external` 是空的 —— 不向任何别的包借东西。
- *
- * 【为什么不用 JSX】
- * 没有打包器，就没有 JSX 变换。所以全程 `React.createElement`。
- *
- * 【为什么不 import DSH 的 UI 组件库】
- * 官方规范要求客户端插件照抄 markup、只用 `--dsw-alias-*` 主题 token，
- * 而不是 import `@deepseek-ai/dsh-client-ui-primitives`。照做的好处很实在：
- * **我们不跟任何插件共享运行时代码**，别的插件换 React 版本、换 UI 库版本，
- * 都伤不到我们。`dsh-context` 就借了那个库，它承担了我们不用承担的风险。
- *
- * ─────────────────────────────────────────────────────────────
- * 界面只有三件事：**看 / 删 / 带走**。
- *
- * 唯一不能省的是**删**：在那之前，想删一条记忆得自己去编辑 jsonl 文件。
- * 会做这件事的人不需要面板，需要面板的人不会做这件事。
- */
+/** 肥鱼日记：手写客户端模块，不经构建，不依赖宿主内部 UI 包。 */
 window.__ModuleLoader__.load({
   id: 'feiyu-notes',
-
   factory: (require) => {
     const React = require('react');
     const h = React.createElement;
-    const { useState, useEffect } = React;
-
-    /** 侧栏格子的 id，同时也是主面板的 key。**必须与注册时一致。** */
+    const { useState, useEffect, useRef } = React;
     const PANEL_ID = 'feiyu-notes';
-    /** 主机的数据接口前缀，和 host 半边的 PANEL_BASE 必须对得上 */
     const API = '/feiyu-notes';
 
-    /**
-     * 主题 token。全部走 CSS 变量，浅色/深色自动跟着切换 ——
-     * 这几个 token 的 `requiresLightAndDark` 都是 true，写死颜色就会翻车。
-     */
-    const C = {
-      bg: 'var(--dsw-alias-bg-base)',
-      layer1: 'var(--dsw-alias-bg-layer-1)',
-      layer2: 'var(--dsw-alias-bg-layer-2)',
-      border1: 'var(--dsw-alias-border-l1)',
-      border2: 'var(--dsw-alias-border-l2)',
-      text1: 'var(--dsw-alias-label-primary)',
-      text2: 'var(--dsw-alias-label-secondary)',
-      idle: 'var(--dsw-alias-state-idle-primary)',
-      err: 'var(--dsw-alias-state-error-primary)',
-      brand: 'var(--dsw-alias-brand-primary)',
-    };
+    const CSS = `
+      .feiyu-reader {
+        --fy-bg: var(--dsw-alias-bg-base);
+        --fy-paper: var(--dsw-alias-bg-layer-1);
+        --fy-soft: var(--dsw-alias-bg-layer-2);
+        --fy-line: var(--dsw-alias-border-l1);
+        --fy-ink: var(--dsw-alias-label-primary);
+        --fy-muted: var(--dsw-alias-label-secondary);
+        --fy-accent: var(--dsw-alias-brand-primary);
+        --fy-error: var(--dsw-alias-state-error-primary);
+        --fy-reading: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "SimSun", serif;
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        max-height: 100%;
+        min-height: 0;
+        min-width: 0;
+        overflow: hidden;
+        container-type: inline-size;
+        background: var(--fy-bg);
+        color: var(--fy-ink);
+        font: 14px/1.6 "Microsoft YaHei UI", "PingFang SC", sans-serif;
+      }
+      .feiyu-reader * { box-sizing: border-box; }
+      .feiyu-reader button, .feiyu-reader input { font: inherit; color: inherit; }
+      .feiyu-reader button { cursor: pointer; border: 0; }
+      .feiyu-reader button:disabled { cursor: default; opacity: .5; }
+      .feiyu-reader button:focus-visible, .feiyu-reader input:focus-visible,
+      .feiyu-reader a:focus-visible, .feiyu-reader summary:focus-visible {
+        outline: 2px solid var(--fy-accent);
+        outline-offset: 3px;
+      }
+      .feiyu-reader button:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; }
+      .feiyu-reader h1, .feiyu-reader h2, .feiyu-reader h3, .feiyu-reader p { margin: 0; }
+      .feiyu-reader a { color: var(--fy-accent); }
 
-    /* ───────────────────────── 图标 ───────────────────────── */
+      .fy-top {
+        width: 100%; max-width: 1500px; margin: 0 auto; padding: 28px 38px 0;
+        display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 16px;
+      }
+      .fy-brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+      .fy-brand > div { min-width: 0; }
+      .fy-fish {
+        width: 43px; height: 43px; flex: 0 0 auto; display: grid; place-items: center;
+        background: var(--fy-soft); color: var(--fy-accent); border-radius: 17px 17px 17px 5px;
+      }
+      .fy-brand h1 { font-size: 19px; font-weight: 600; letter-spacing: .08em; }
+      .fy-meta { font-size: 11px; color: var(--fy-muted); margin-top: 3px !important; overflow-wrap: anywhere; }
+      .fy-tools { display: flex; flex: 0 0 auto; gap: 18px; flex-wrap: wrap; align-items: center; font-size: 12px; }
+      .fy-text-button { background: none; padding: 0; color: var(--fy-accent) !important; }
+      .fy-nav {
+        width: 100%; max-width: 1500px; margin: 23px auto 0; padding: 0 38px;
+        display: flex; flex: 0 0 auto; gap: 29px;
+      }
+      .fy-nav button {
+        display: flex; align-items: center; gap: 9px; background: none; color: var(--fy-muted);
+        padding: 9px 4px 14px; border-bottom: 3px solid transparent; font-size: 15px;
+      }
+      .fy-nav button[aria-current=page] { color: var(--fy-ink); border-bottom-color: var(--fy-accent); font-weight: 600; }
+      .fy-count { font-size: 11px; font-weight: 400; background: var(--fy-soft); border-radius: 4px; padding: 0 6px; color: var(--fy-muted); }
+      .fy-alerts { width: calc(100% - 76px); max-width: 1424px; max-height: 25%; flex: 0 0 auto; overflow: auto; margin: 12px auto; }
+      .fy-alerts:empty { display: none; }
+      .fy-notice { padding: 11px 14px; background: var(--fy-soft); border-left: 2px solid var(--fy-accent); font-size: 12px; line-height: 1.8; margin-bottom: 12px !important; overflow-wrap: anywhere; }
+      .fy-alerts > :last-child { margin-bottom: 0 !important; }
+      .fy-error { border-color: var(--fy-error); color: var(--fy-error); }
 
-    /**
-     * 侧栏图标。owner 会传 `{ size, active }` 进来 ——
-     * 这是 `SidebarPanelIconOwnerProps`，别改成别的 props 名。
-     */
+      /* 最小高度必须逐层放开，列表长度才不会撑大宿主面板。 */
+      .fy-shell {
+        width: calc(100% - 76px); max-width: 1424px; margin: 0 auto 18px; flex: 1 1 0;
+        display: grid; grid-template-columns: 290px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
+        min-height: 0; min-width: 0; overflow: hidden;
+        border: 1px solid var(--fy-line); border-radius: 0 15px 15px 15px; background: var(--fy-paper);
+      }
+      .fy-catalog {
+        display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden;
+        border-right: 1px solid var(--fy-line); background: var(--fy-bg);
+      }
+      .fy-filter { padding: 24px 20px 17px; flex: 0 0 auto; border-bottom: 1px solid var(--fy-line); }
+      .fy-search { display: flex; align-items: center; gap: 8px; padding: 0 10px; border: 1px solid var(--fy-line); border-radius: 7px; background: var(--fy-paper); }
+      .fy-search input { min-width: 0; width: 100%; border: 0; background: none; padding: 9px 0; font-size: 12px; }
+      .fy-dates { display: flex; align-items: center; gap: 7px; margin-top: 12px; color: var(--fy-muted); }
+      .fy-dates label { min-width: 0; flex: 1; font-size: 10px; }
+      .fy-dates input { display: block; width: 100%; min-width: 0; max-width: 100%; padding: 4px 3px; border: 1px solid var(--fy-line); border-radius: 4px; background: var(--fy-paper); font-size: 11px; }
+      .fy-dates input:disabled { opacity: .5; }
+      .fy-hint { font-size: 11px; line-height: 1.8; color: var(--fy-muted); margin-top: 9px !important; }
+      .fy-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
+      .fy-chip { padding: 3px 9px; border-radius: 5px; background: none; font-size: 11px !important; color: var(--fy-muted) !important; }
+      .fy-chip[aria-pressed=true] { background: var(--fy-soft); color: var(--fy-accent) !important; font-weight: 600; }
+      .fy-list-meta { display: flex; flex: 0 0 auto; justify-content: space-between; gap: 8px; align-items: center; padding: 14px 21px 5px; font-size: 11px; color: var(--fy-muted); }
+      .fy-list {
+        position: relative; flex: 1 1 0; min-height: 0; min-width: 0; padding: 6px 10px 18px;
+        overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; overflow-anchor: none;
+      }
+      .fy-entry { width: 100%; min-width: 0; display: block; text-align: left; background: none; padding: 15px 12px; border-radius: 7px; margin-bottom: 3px; border-left: 3px solid transparent !important; }
+      .fy-entry[aria-current=true] { background: var(--fy-soft); border-left-color: var(--fy-accent) !important; }
+      .fy-entry-top { display: flex; justify-content: space-between; align-items: start; gap: 6px; font-size: 10px; color: var(--fy-muted); }
+      .fy-entry-top > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+      .fy-entry-title { display: block; font-size: 13px; font-weight: 600; line-height: 1.7; margin: 6px 0 5px; overflow-wrap: anywhere; }
+      .fy-entry-copy { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: var(--fy-muted); font-size: 11px; line-height: 1.8; overflow-wrap: anywhere; }
+      .fy-badge { display: inline-block; flex-shrink: 0; padding: 1px 7px; border-radius: 4px; background: var(--fy-soft); color: var(--fy-accent); font: 11px/1.9 "Microsoft YaHei UI", "PingFang SC", sans-serif; }
+      .fy-badge-muted { color: var(--fy-muted); }
+
+      .fy-reading { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
+      .fy-reading-head { display: flex; flex: 0 0 auto; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 21px 30px; border-bottom: 1px solid var(--fy-line); font-size: 11px; color: var(--fy-muted); }
+      .fy-back-list { display: none; }
+      .fy-reading-body {
+        display: grid; grid-template-columns: minmax(0, 1fr) 244px; flex: 1 1 0; min-height: 0; min-width: 0;
+        overflow: auto; overscroll-behavior: contain; overflow-anchor: none;
+      }
+      .fy-page { padding: 43px 38px 44px; min-width: 0; }
+      .fy-page h2 { font-family: var(--fy-reading); font-size: 28px; line-height: 1.65; letter-spacing: .035em; font-weight: 600; margin: 13px 0 22px; overflow-wrap: anywhere; }
+      .fy-dateline { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--fy-muted); }
+      .fy-body-copy { font-family: var(--fy-reading); font-size: 16px; line-height: 2.15; letter-spacing: .025em; max-width: 38em; white-space: pre-wrap; overflow-wrap: anywhere; }
+      .fy-body-copy p+p { margin-top: 17px; }
+      .fy-keywords { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 27px; }
+      .fy-keyword { padding: 0; background: none; color: var(--fy-muted) !important; font-size: 11px !important; border-bottom: 1px solid var(--fy-line) !important; overflow-wrap: anywhere; }
+      .fy-foot-note { font-size: 11px; color: var(--fy-muted); margin-top: 30px !important; line-height: 1.8; }
+      .fy-margin { border-left: 1px solid var(--fy-line); background: var(--fy-bg); padding: 29px 21px; min-width: 0; overflow-wrap: anywhere; }
+      .fy-margin h3 { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; margin-bottom: 12px; }
+      .fy-margin p { font-size: 12px; line-height: 1.9; }
+      .fy-margin section+section { margin-top: 30px; }
+      .fy-side-item { padding: 13px 0 17px; border-bottom: 1px solid var(--fy-line); }
+      .fy-side-item:first-of-type { padding-top: 3px; }
+      .fy-side-item:last-child { border: 0; }
+      .fy-side-meta { font-size: 10px; color: var(--fy-muted); margin-bottom: 7px; }
+      .fy-side-link { display: block; width: 100%; padding: 0; background: none; text-align: left; font-size: 12px !important; line-height: 1.9; overflow-wrap: anywhere; }
+      .fy-side-label { display: block; font-size: 10px; color: var(--fy-accent); margin-top: 8px; }
+      .fy-sources { margin-top: 34px; border-top: 1px solid var(--fy-line); padding-top: 20px; }
+      .fy-sources h3 { font-size: 12px; font-weight: 500; margin-bottom: 5px; }
+      .fy-source-row { display: flex; gap: 10px; align-items: start; padding: 12px 0; border-bottom: 1px solid var(--fy-line); }
+      .fy-source-row:last-child { border: 0; }
+      .fy-source-day { flex: 0 0 47px; font-size: 10px; color: var(--fy-accent); padding-top: 2px; }
+      .fy-source-row button { min-width: 0; background: none; padding: 0; text-align: left; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
+      .fy-quote summary { cursor: pointer; font-size: 12px; }
+      .fy-quote blockquote { margin: 16px 0 0; padding-left: 15px; border-left: 2px solid var(--fy-line); font: 15px/2 var(--fy-reading); white-space: pre-wrap; overflow-wrap: anywhere; }
+      .fy-versions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 20px; }
+      .fy-versions button { padding: 4px 9px; background: none; font-size: 11px; border: 1px solid var(--fy-line); border-radius: 4px; }
+      .fy-versions button[aria-pressed=true] { background: var(--fy-soft); color: var(--fy-accent); border-color: var(--fy-accent); }
+      .fy-history { border-left: 1px solid var(--fy-line); padding: 0 0 17px 14px; position: relative; }
+      .fy-history:before { content: ""; position: absolute; width: 7px; height: 7px; border: 2px solid var(--fy-line); border-radius: 50%; background: var(--fy-paper); left: -4px; top: 5px; }
+      .fy-history-current:before { background: var(--fy-accent); border-color: var(--fy-accent); }
+      .fy-history button { background: none; padding: 0; text-align: left; color: var(--fy-accent); font-size: 12px; }
+      .fy-history small { display: block; font-size: 10px; color: var(--fy-muted); margin-top: 5px; }
+      .fy-history p { font-size: 11px; color: var(--fy-muted); margin-top: 5px; }
+      .fy-hand-paper { background-image: repeating-linear-gradient(transparent, transparent 33px, var(--fy-line) 33px, var(--fy-line) 34px); font-family: var(--fy-reading); font-size: 18px; line-height: 34px; white-space: pre-wrap; overflow-wrap: anywhere; padding-bottom: 68px; margin-top: 26px; }
+      .fy-forget { display: flex; justify-content: flex-end; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 32px; font-size: 12px; }
+      .fy-forget button { background: none; padding: 0; font-size: 12px; color: var(--fy-muted); }
+      .fy-danger { color: var(--fy-error) !important; }
+      .fy-empty { padding: 40px 16px; text-align: center; color: var(--fy-muted); font-size: 12px; }
+      .fy-empty button { margin-top: 12px; }
+      .fy-blank { min-height: 0; overflow: auto; padding: 60px 30px; color: var(--fy-muted); }
+      .fy-blank h2 { font: 24px var(--fy-reading); margin-bottom: 12px; }
+      .fy-bottom {
+        display: flex; flex: 0 0 auto; width: 100%; max-width: 1500px; max-height: 30%; min-width: 0;
+        margin: 0 auto; padding: 0 38px 20px; justify-content: space-between; align-items: start;
+        gap: 20px; overflow: auto; font-size: 11px; color: var(--fy-muted);
+      }
+      .fy-bottom > p { min-width: 0; overflow-wrap: anywhere; }
+      .fy-diagnostics { min-width: 0; width: 50%; max-width: 600px; }
+      .fy-diagnostics summary { cursor: pointer; }
+      .fy-diagnostics pre { max-width: 100%; max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.8 monospace; padding: 12px; background: var(--fy-soft); border-radius: 5px; }
+
+      @container(max-width:1130px) {
+        .fy-shell { width: calc(100% - 48px); grid-template-columns: 260px minmax(0, 1fr); }
+        .fy-reading-body { display: block; }
+        .fy-margin { border-left: 0; border-top: 1px solid var(--fy-line); padding: 24px 30px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 26px; }
+        .fy-margin section+section { margin-top: 0; }
+        .fy-page { padding: 32px; }
+        .fy-top { padding: 23px 24px 0; }
+        .fy-nav { padding: 0 24px; }
+        .fy-page h2 { font-size: 26px; }
+        .fy-alerts { width: calc(100% - 48px); }
+        .fy-bottom { padding-left: 24px; padding-right: 24px; }
+      }
+      @container(max-width:680px) {
+        .fy-top { padding: 20px 18px 0; align-items: start; }
+        .fy-fish { width: 37px; height: 37px; border-radius: 13px 13px 13px 4px; }
+        .fy-brand { gap: 9px; }
+        .fy-brand h1 { font-size: 17px; }
+        .fy-meta { font-size: 10px; }
+        .fy-tools { font-size: 10px; gap: 8px; justify-content: flex-end; max-width: 125px; }
+        .fy-nav { padding: 0 18px; gap: 25px; margin-top: 18px; }
+        .fy-nav button { font-size: 14px; padding-bottom: 12px; }
+        .fy-shell { width: calc(100% - 24px); display: block; margin-bottom: 14px; border-radius: 0 10px 10px 10px; }
+        .fy-catalog { border: 0; height: 100%; }
+        .fy-reading { display: none; height: 100%; }
+        .fy-detail .fy-catalog { display: none; }
+        .fy-detail .fy-reading { display: flex; }
+        .fy-filter { padding: 18px; }
+        .fy-dates { gap: 10px; }
+        .fy-dates input { padding: 6px; font-size: 12px; }
+        .fy-list { padding: 5px 8px 20px; }
+        .fy-entry { padding: 17px 12px; }
+        .fy-entry-title { font-size: 14px; }
+        .fy-entry-copy { font-size: 12px; }
+        .fy-entry-top { font-size: 11px; }
+        .fy-reading-head { padding: 16px 20px; }
+        .fy-back-list { display: inline; }
+        .fy-page { padding: 26px 23px 33px; }
+        .fy-page h2 { font-size: 26px; margin-top: 15px; }
+        .fy-body-copy { font-size: 16px; line-height: 2.1; }
+        .fy-margin { padding: 24px 23px; display: block; }
+        .fy-margin section+section { margin-top: 26px; }
+        .fy-margin h3 { font-size: 13px; }
+        .fy-margin p, .fy-side-link, .fy-source-row button { font-size: 13px !important; }
+        .fy-bottom { padding: 0 18px 12px; display: block; }
+        .fy-diagnostics { margin-top: 8px; width: 100%; }
+        .fy-alerts { width: calc(100% - 24px); }
+        .fy-hand-paper { font-size: 17px; }
+      }
+      @media(prefers-reduced-motion:no-preference) {
+        .fy-page { animation: feiyu-open-page .2s ease-out; }
+        @keyframes feiyu-open-page {
+          from { opacity: .6; transform: translateY(4px); }
+          to { opacity: 1; transform: none; }
+        }
+      }
+    `;
+
     function Icon(props) {
       const size = props && typeof props.size === 'number' ? props.size : 20;
-      const active = Boolean(props && props.active);
-      return h(
-        'svg',
-        {
-          width: size,
-          height: size,
-          viewBox: '0 0 24 24',
-          fill: 'none',
-          role: 'img',
-          'aria-label': '肥鱼日记',
-          style: { display: 'block', opacity: active ? 1 : 0.72 },
-        },
-        h('ellipse', {
-          cx: 14,
-          cy: 12,
-          rx: 7.6,
-          ry: 5.2,
-          stroke: 'currentColor',
-          strokeWidth: 1.5,
-        }),
-        h('path', {
-          d: 'M6.9 12 L2 8.2 L2 15.8 Z',
-          stroke: 'currentColor',
-          strokeWidth: 1.5,
-          strokeLinejoin: 'round',
-        }),
-        h('circle', { cx: 18.4, cy: 10.6, r: 1.05, fill: 'currentColor' }),
-      );
+      return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', role: 'img',
+        'aria-label': '肥鱼日记', style: { display: 'block', opacity: props && props.active ? 1 : 0.72 } },
+      h('ellipse', { cx: 14, cy: 12, rx: 7.6, ry: 5.2, stroke: 'currentColor', strokeWidth: 1.5 }),
+      h('path', { d: 'M6.9 12 L2 8.2 L2 15.8 Z', stroke: 'currentColor', strokeWidth: 1.5, strokeLinejoin: 'round' }),
+      h('circle', { cx: 18.4, cy: 10.6, r: 1.05, fill: 'currentColor' }));
     }
 
-    /* ───────────────────────── 小组件 ───────────────────────── */
+    const latest = (review) => review.versions[review.versions.length - 1];
+    const groupLabel = (group) => group === 0 ? '全局回顾' : `第 ${group} 组`;
+    const statusLabel = (status) => ({ active: '草稿', needsReview: '待复核', withdrawn: '已撤回' })[status];
+    const versionLabel = (version, index) => index === 0 ? '原稿' : version.kind === '撤回' ? '撤回理由' : `修订 ${index}`;
+    const emptyView = (tab) => ({ tab, id: null, query: '', from: '', to: '', type: 'all', version: null,
+      detail: false, returnReview: null, focus: null });
 
-    function Section(props) {
-      return h(
-        'section',
-        { style: { marginTop: 22 } },
-        h(
-          'h3',
-          {
-            style: {
-              margin: '0 0 10px',
-              fontSize: 12,
-              fontWeight: 600,
-              letterSpacing: '0.06em',
-              color: C.text2,
-            },
-          },
-          props.title,
-        ),
-        props.children,
-      );
+    function excerpt(text, limit = 28) {
+      const first = text.trim().split(/[。！？\n]/, 1)[0] || text.trim();
+      const chars = Array.from(first);
+      return chars.length > limit ? `${chars.slice(0, limit).join('')}…` : first || '空白记录';
     }
 
-    function Empty(props) {
-      return h(
-        'p',
-        { style: { margin: 0, fontSize: 13, lineHeight: 1.7, color: C.text2 } },
-        props.text,
-      );
+    function dateLabel(date, full = false) {
+      if (!date) return '未注明日期';
+      const [year, month, day] = date.split('-');
+      return full ? `${year} 年 ${Number(month)} 月 ${Number(day)} 日` : `${month} / ${day}`;
     }
 
-    /* ───────────────────────── 一条日记 ───────────────────────── */
-
-    function Entry(props) {
-      const e = props.entry;
-      const [confirming, setConfirming] = useState(false);
-      const when = dayLabel(e.created_at);
-
-      return h(
-        'article',
-        {
-          style: {
-            position: 'relative',
-            padding: '12px 14px',
-            marginBottom: 8,
-            borderRadius: 10,
-            background: C.layer1,
-            border: `1px solid ${C.border1}`,
-          },
-        },
-        h(
-          'div',
-          {
-            style: {
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              marginBottom: 6,
-              fontSize: 11,
-              color: C.text2,
-            },
-          },
-          h('span', null, when),
-          // tags（给这条日记贴分类）2026-10-27 停止产出，不再显示。
-          // 老数据还在文件里，要看就翻日记.md 或 jsonl。
-        ),
-        h(
-          'p',
-          { style: { margin: 0, fontSize: 13, lineHeight: 1.75, color: C.text1 } },
-          e.text,
-        ),
-        // 「忘掉」—— 这个面板存在的一半理由
-        h(
-          'div',
-          { style: { marginTop: 8, display: 'flex', justifyContent: 'flex-end' } },
-          confirming
-            ? h(
-                'span',
-                { style: { display: 'inline-flex', gap: 10, alignItems: 'center', fontSize: 12 } },
-                h('span', { style: { color: C.text2 } }, '确定忘掉？'),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => props.onForget(e.id),
-                    style: linkStyle(C.err),
-                  },
-                  '忘掉',
-                ),
-                h(
-                  'button',
-                  { type: 'button', onClick: () => setConfirming(false), style: linkStyle(C.text2) },
-                  '算了',
-                ),
-              )
-            : h(
-                'button',
-                {
-                  type: 'button',
-                  onClick: () => setConfirming(true),
-                  title: '从档案里删掉这一条',
-                  style: {
-                    ...linkStyle(C.text2),
-                    opacity: props.busy ? 0.5 : 0.75,
-                  },
-                  disabled: Boolean(props.busy),
-                },
-                '忘掉',
-              ),
-        ),
-      );
+    function Badge({ status, text }) {
+      return h('span', { className: `fy-badge${status === 'withdrawn' || text ? ' fy-badge-muted' : ''}` }, text || statusLabel(status));
     }
 
-    function linkStyle(color) {
-      return {
-        margin: 0,
-        padding: 0,
-        border: 0,
-        background: 'none',
-        color,
-        font: 'inherit',
-        fontSize: 12,
-        cursor: 'pointer',
-        textDecoration: 'underline',
-        textUnderlineOffset: 3,
-      };
+    function Body({ text }) {
+      return h('div', { className: 'fy-body-copy' }, text.split(/\n\s*\n/).map((part, index) => h('p', { key: index }, part)));
     }
-
-    /** 时间说人话：今天 / 昨天 / 3 天前 / 10-05 */
-    function dayLabel(ts) {
-      if (!Number.isFinite(ts)) return '';
-      const startOfDay = (t) => {
-        const d = new Date(t);
-        d.setHours(0, 0, 0, 0);
-        return d.getTime();
-      };
-      const days = Math.round((startOfDay(Date.now()) - startOfDay(ts)) / 86400000);
-      if (days <= 0) return '今天';
-      if (days === 1) return '昨天';
-      if (days < 7) return `${days} 天前`;
-      const d = new Date(ts);
-      return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')}`;
-    }
-
-    /* ───────────────────────── 主面板 ───────────────────────── */
 
     function Panel() {
       const [phase, setPhase] = useState('loading');
-      const [state, setState] = useState(null);
+      const [data, setData] = useState(null);
       const [error, setError] = useState('');
       const [busy, setBusy] = useState('');
       const [tick, setTick] = useState(0);
+      const [refreshing, setRefreshing] = useState(false);
+      const [view, setView] = useState(() => emptyView('diary'));
+      const [confirming, setConfirming] = useState(null);
+      const scroll = useRef({ listKey: null, listTop: 0, readingKey: null, focus: null, revealList: false });
 
       useEffect(() => {
         let alive = true;
         fetch(`${API}/state`, { headers: { Accept: 'application/json' } })
-          .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-          .then((data) => {
+          .then((r) => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))
+          .then((value) => {
             if (!alive) return;
-            setState(data);
+            setData(value);
             setPhase('ready');
+            setError('');
           })
           .catch((err) => {
             if (!alive) return;
-            setError(String((err && err.message) || err));
+            setError(`读不到档案：${String(err.message || err)}`);
             setPhase('error');
-          });
-        return () => {
-          alive = false;
-        };
+          })
+          .finally(() => { if (alive) setRefreshing(false); });
+        return () => { alive = false; };
       }, [tick]);
+
+      function refresh() {
+        setRefreshing(true);
+        setTick((n) => n + 1);
+      }
+
+      function changeView(next) {
+        scroll.current.focus = next.focus || null;
+        scroll.current.revealList = next.focus === 'title' || next.focus === 'list';
+        if (next.focus === 'title') scroll.current.readingKey = null;
+        setConfirming(null);
+        setView((previous) => ({ ...previous, focus: null, ...next }));
+      }
+
+      function focusElement(element, target) {
+        if (element && scroll.current.focus === target) {
+          element.focus({ preventScroll: true });
+          scroll.current.focus = null;
+        }
+      }
 
       function forget(id) {
         setBusy(id);
         fetch(`${API}/forget`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id }),
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }),
         })
-          // ⚠️ **必须检查 r.ok。**
-          //
-          // 这里原来是 `.then((r) => r.json())` —— 服务端回 400/403 时 JSON 照样
-          // 能解析，于是被当成成功，接着刷新一遍、什么都没变。表现就是
-          // **「忘掉按钮点不动」**：没有报错、没有删除、没有任何提示。
-          //
-          // 2026-10-26 社区报的那个 bug，一半就出在这里：把它变成静默。
-          .then((r) =>
-            r
-              .json()
-              .catch(() => ({}))
-              .then((body) => {
-                if (!r.ok) throw new Error(body?.error || `HTTP ${r.status}`);
-                return body;
-              }),
-          )
+          .then((r) => r.json().catch(() => ({})).then((body) => {
+            if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+            return body;
+          }))
           .then(() => {
-            setBusy('');
+            // 删除后重读服务端，来源断开、回望撤下和 ID 变化由同一份状态反映。
+            setConfirming(null);
             setError('');
-            setTick((n) => n + 1);
+            refresh();
           })
-          .catch((err) => {
-            setBusy('');
-            setError(`删不掉：${String((err && err.message) || err)}`);
-          });
+          .catch((err) => setError(`删不掉：${String(err.message || err)}`))
+          .finally(() => setBusy(''));
       }
 
-      const wrap = { height: '100%', overflowY: 'auto', background: C.bg, color: C.text1 };
-      const inner = { maxWidth: 720, margin: '0 auto', padding: '28px 24px 60px' };
-
-      if (phase === 'loading') {
-        return h('div', { style: wrap }, h('div', { style: inner }, h(Empty, { text: '翻档案…' })));
-      }
-      if (phase === 'error') {
-        return h(
-          'div',
-          { style: wrap },
-          h(
-            'div',
-            { style: inner },
-            h(Empty, { text: `读不到档案：${error}` }),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => setTick((n) => n + 1),
-                style: { ...linkStyle(C.brand), marginTop: 10 },
-              },
-              '再试一次',
-            ),
-          ),
-        );
-      }
-
-      const d = state || {};
-      const facts = d.facts || {};
-      // traits（印象）2026-10-27 整类下线 —— 面板不显示，固化也不再产出。
-      // 数据还在档案里，要看就翻 relationship.json。
+      const d = data || {};
       const diary = d.diary || [];
+      const handNotes = d.handNotes || [];
+      const reviews = (d.reviews || []).filter((review) => review.versions.length > 0);
+      const byId = new Map(diary.map((entry) => [entry.id, entry]));
+      const rows = view.tab === 'diary' ? diary : view.tab === 'hand' ? handNotes : reviews;
+      const currentVersion = (item) => view.tab === 'review' ? latest(item) : item;
+      const sourceDates = (item) => view.tab === 'review'
+        ? [...new Set(latest(item).ids.map((id) => byId.get(id)?.date).filter(Boolean))]
+        : item.date ? [item.date] : [];
+      const found = rows.filter((item) => {
+        const version = currentVersion(item);
+        const haystack = [version.text, ...(item.keywords || []), ...(view.tab === 'review'
+          ? version.ids.map((id) => byId.get(id)?.text || '') : [])].join(' ').toLowerCase();
+        const type = view.tab === 'diary' ? item.kind === 'note' ? 'note' : 'diary' : item.status;
+        return (!view.query.trim() || haystack.includes(view.query.trim().toLowerCase()))
+          && (view.type === 'all' || view.type === type)
+          && ((!view.from && !view.to) || sourceDates(item).some((date) =>
+            (!view.from || date >= view.from) && (!view.to || date <= view.to)));
+      });
+      const item = found.find((row) => row.id === view.id) || found[0];
+      const versionIndex = view.tab === 'review' && item
+        ? view.id === item.id && view.version !== null ? Math.min(view.version, item.versions.length - 1) : item.versions.length - 1
+        : null;
+      const version = item && (view.tab === 'review' ? item.versions[versionIndex] : item);
+      const auxiliaryError = view.tab === 'hand' ? d.handNotesError : view.tab === 'review' ? d.reviewsError : false;
+      const filters = view.tab === 'diary' ? [['all', '全部'], ['diary', '日记'], ['note', '随手记']]
+        : view.tab === 'review' ? [['all', '全部'], ['active', '草稿'], ['needsReview', '待复核'], ['withdrawn', '已撤回']] : [];
+      const listKey = JSON.stringify([view.tab, view.query, view.from, view.to, view.type]);
+      const readingKey = JSON.stringify([listKey, item?.id, versionIndex]);
 
-      const head = [];
-      head.push(`本地存储 · ${d.count || 0} 条`);
-      if (facts.days > 0) head.push(`认识 ${facts.days} 天`);
-      if (facts.nickname) head.push(`他管我叫"${facts.nickname}"`);
-      if (d.degraded) head.push('档案只读');
+      function attachList(element) {
+        if (!element) return;
+        const saved = scroll.current;
+        if (saved.listKey !== listKey) {
+          saved.listKey = listKey;
+          saved.listTop = 0;
+        }
+        // 窄屏隐藏列表时会产生零高度和滚动事件，不能覆盖返回位置。
+        if (element.clientHeight > 0) {
+          element.scrollTop = saved.listTop;
+          if (saved.revealList) {
+            const selected = element.querySelector('[aria-current="true"]');
+            if (selected) {
+              const bottom = selected.offsetTop + selected.offsetHeight;
+              if (selected.offsetTop < element.scrollTop) element.scrollTop = selected.offsetTop;
+              else if (bottom > element.scrollTop + element.clientHeight) element.scrollTop = bottom - element.clientHeight;
+            }
+            saved.revealList = false;
+          }
+          saved.listTop = element.scrollTop;
+        }
+      }
 
-      return h(
-        'div',
-        { style: wrap },
-        h(
-          'div',
-          { style: inner },
+      function attachReading(element) {
+        if (element && element.clientHeight > 0 && scroll.current.readingKey !== readingKey) {
+          element.scrollTop = 0;
+          scroll.current.readingKey = readingKey;
+        }
+      }
 
-          // ── 标题 ──
-          h('h2', { style: { margin: 0, fontSize: 18, fontWeight: 600 } }, '肥鱼日记'),
-          h(
-            'p',
-            { style: { margin: '6px 0 0', fontSize: 12, color: C.text2 } },
-            head.join(' · '),
-          ),
+      function openDiary(id, fromReview = false) {
+        const returnReview = fromReview ? { ...view, id: item.id, version: versionIndex,
+          listPosition: { key: scroll.current.listKey, top: scroll.current.listTop } } : view.returnReview;
+        changeView({ ...emptyView('diary'), id, detail: true, focus: 'title', returnReview });
+      }
 
-          // ── 出错横幅 ──
-          //
-          // 之前「忘掉」失败是**完全静默**的：服务端回 400/403，前端把 JSON
-          // 当成功、刷新一遍、什么都没变 —— 用户只看到「点不动」。
-          // 现在失败会出现在这里，而且带着服务端说的原因。
-          error !== ''
-            ? h(
-                'p',
-                {
-                  style: {
-                    margin: '10px 0 0',
-                    padding: '8px 10px',
-                    fontSize: 12,
-                    lineHeight: 1.6,
-                    color: C.err,
-                    border: `1px solid ${C.err}`,
-                    borderRadius: 6,
-                  },
-                },
-                error,
-              )
-            : null,
+      function openReview(id) {
+        changeView({ ...emptyView('review'), id, detail: true, focus: 'title' });
+      }
 
-          // ── 「我对他的一些印象」（traits）2026-10-27 整栏下线 ──
-          // 注入层、固化侧都删了 —— 面板这里跟着删，不然界面上还挂着一栏，
-          // 而它永远不会再有新内容（只能显示砍之前的老数据）。
-          // 档案里那些 traits 一个字没删，要看就翻 relationship.json。
+      function openVersion(index) {
+        changeView({ id: item.id, version: index, focus: 'version' });
+      }
 
-          // ── 「我最近常说的」（lexicon）2026-10-27 整栏下线 ──
-          // 同一刀：词表不再产出，这栏只剩历史。
+      function sourceRows(ids) {
+        return ids.map((id) => {
+          const source = byId.get(id);
+          return h('div', { className: 'fy-source-row', key: id },
+            h('span', { className: 'fy-source-day' }, source ? dateLabel(source.date) : '—'),
+            source ? h('button', { type: 'button', 'data-source': id, onClick: () => openDiary(id, true) },
+              excerpt(source.text, 55))
+              : h('span', { className: 'fy-hint' }, '来源日记已不可用'));
+        });
+      }
 
-          // 「上一棒留下的」那一栏 2026-10-27 整栏下线 ──
-          // 档案里那些 about="self" 的 trait 一个字没删，只是不再显示。
+      function renderReading() {
+        const context = view.tab === 'hand' ? '手记 / 手写短笺' : view.tab === 'review' ? '回望 / 整理草稿'
+          : item?.kind === 'note' ? '日记 / 随手记' : '日记 / 当时记下的事';
+        const header = h('div', { className: 'fy-reading-head' },
+          h('button', { type: 'button', className: 'fy-text-button fy-back-list', 'data-action': 'back-list',
+            onClick: () => changeView({ detail: false, focus: 'list', id: item?.id || null }) }, '返回列表'),
+          h('span', null, context),
+          view.returnReview && view.tab === 'diary' && h('button', { type: 'button', className: 'fy-text-button',
+            'data-action': 'return-review', onClick: () => {
+              const { listPosition, ...back } = view.returnReview;
+              scroll.current.listKey = listPosition.key;
+              scroll.current.listTop = listPosition.top;
+              changeView({ ...back, detail: true, focus: 'title', returnReview: null });
+            } }, '返回刚才的回望'));
+        if (!item) return h('section', { className: 'fy-reading', 'aria-label': '阅读正文' }, header,
+          h('div', { className: 'fy-blank' }, h('h2', null, auxiliaryError ? '暂时读不到这部分' : '这里还没有内容'),
+            h('p', null, auxiliaryError ? '可以先翻日记，稍后刷新。' : '选择其他分类，或清除筛选。')));
 
-          // 「我还欠着他的」那一栏随功能一起删了（2026-10-24）。
+        const title = h('h2', { key: 'title', tabIndex: -1, 'data-reading-title': true,
+          ref: (element) => focusElement(element, 'title') }, excerpt(version.text));
+        let page;
+        let margin;
+        if (view.tab === 'hand') {
+          page = [h('div', { className: 'fy-dateline', key: 'date' }, '未注明日期', h(Badge, { text: '手记' })),
+            title, h('div', { className: 'fy-hand-paper', key: 'text' }, item.text),
+            h('p', { className: 'fy-foot-note', key: 'foot' }, '来自 手记.md')];
+          margin = h('section', null, h('h3', null, '原样留着'), h('p', null, '短笺独立保存，按原文阅读。'),
+            h('p', { className: 'fy-hint' }, '没有关联日记'));
+        } else if (view.tab === 'diary') {
+          const related = reviews.filter((review) => review.versions.some((v) => v.ids.includes(item.id)));
+          const linked = [];
+          if (item.link) linked.push({ source: byId.get(item.link.id), label: item.link.type === 'correction' ? '更正了这篇' : '接着这篇往下写' });
+          diary.filter((entry) => entry.link?.id === item.id).forEach((entry) => linked.push({ source: entry,
+            label: entry.link.type === 'correction' ? '后来更正' : '后来的日记' }));
+          page = [h('div', { className: 'fy-dateline', key: 'date' }, dateLabel(item.date, true),
+            item.kind === 'note' && h(Badge, { text: '随手记' })), title, h(Body, { key: 'body', text: item.text }),
+          (item.keywords || []).length > 0 && h('div', { className: 'fy-keywords', 'aria-label': '日记关键词', key: 'keywords' },
+            item.keywords.map((keyword) => h('button', { key: keyword, type: 'button', className: 'fy-keyword', 'data-keyword': keyword,
+              onClick: () => changeView({ query: keyword, from: '', to: '', type: 'all', detail: false, focus: 'search', version: null, returnReview: null }) }, keyword))),
+          h('p', { className: 'fy-foot-note', key: 'foot' }, item.kind === 'note' ? '历史随手记，保留原文。' : '日记原文'),
+          item.quote && h('details', { className: 'fy-sources fy-quote', key: 'quote', 'data-action': 'quote' },
+            h('summary', null, '当时的原话片段'), h('blockquote', null, item.quote)),
+          h('div', { className: 'fy-forget', key: 'forget' }, confirming === item.id
+            ? [h('span', { key: 'question' }, '确定忘掉这条？关联的回望也会更新。'),
+              h('button', { type: 'button', key: 'yes', className: 'fy-danger', 'data-action': 'confirm-forget',
+                disabled: Boolean(busy) || refreshing || d.degraded, onClick: () => forget(item.id) }, busy === item.id ? '正在忘掉…' : '确定忘掉'),
+              h('button', { type: 'button', key: 'no', disabled: Boolean(busy), onClick: () => setConfirming(null) }, '算了')]
+            : h('button', { type: 'button', 'data-action': 'forget', disabled: Boolean(busy) || refreshing || d.degraded,
+              title: d.degraded ? '档案只读，暂时无法删除' : '从档案里删掉这一条', onClick: () => setConfirming(item.id) }, '忘掉'))];
+          margin = [h('section', { key: 'reviews' }, h('h3', null, '后来再读', h('span', { className: 'fy-count' }, related.length)),
+            d.reviewsError ? h('p', { className: 'fy-hint' }, '回望暂时读不到，可以稍后刷新。')
+              : related.length ? related.map((review) => h('div', { className: 'fy-side-item', key: review.id },
+                h('div', { className: 'fy-side-meta' }, groupLabel(review.group), '　', latest(review).kind, '　', h(Badge, { status: review.status })),
+                h('button', { type: 'button', className: 'fy-side-link', 'data-review': review.id, onClick: () => openReview(review.id) },
+                  review.status === 'needsReview' ? '这条回望需要重新核对来源。' : excerpt(latest(review).text, 90),
+                  h('span', { className: 'fy-side-label' }, review.versions.length > 1 ? '读回望，含修订历史' : '读回望'))))
+                : h('p', { className: 'fy-hint' }, '还没有引用这篇的回望。')),
+          linked.length > 0 && h('section', { key: 'linked' }, h('h3', null, '这件事的前后'),
+            linked.map(({ source, label }, index) => h('div', { className: 'fy-side-item', key: index },
+              h('div', { className: 'fy-side-meta' }, label, source && `　${dateLabel(source.date)}`),
+              source ? h('button', { type: 'button', className: 'fy-side-link', 'data-diary': source.id, onClick: () => openDiary(source.id) }, excerpt(source.text))
+                : h('p', { className: 'fy-hint' }, '关联日记已不可用'))))];
+        } else {
+          const old = versionIndex < item.versions.length - 1;
+          const notice = item.status === 'needsReview' ? '来源有变化。这份旧稿待复核，暂不作为当前判断。'
+            : item.status === 'withdrawn' ? '这条回望已撤回。原稿和撤回理由仍可翻阅。'
+              : old ? '正在阅读旧版本。最新修订保留在版本记录里。' : '';
+          page = [h('div', { className: 'fy-dateline', key: 'date' }, groupLabel(item.group), h('span', null, version.stage), h(Badge, { status: item.status })),
+            title, notice && h('p', { className: 'fy-notice', key: 'notice' }, notice),
+            item.versions.length > 1 && h('div', { className: 'fy-versions', 'aria-label': '阅读版本', key: 'versions' },
+              item.versions.map((v, index) => h('button', { key: index, type: 'button', 'data-version': index,
+                'aria-pressed': index === versionIndex, ref: (element) => { if (index === versionIndex) focusElement(element, 'version'); },
+                onClick: () => openVersion(index) }, versionLabel(v, index), index === item.versions.length - 1 ? ' · 最新' : ''))),
+            h(Body, { key: 'body', text: version.text }),
+            h('div', { className: 'fy-sources', key: 'sources' }, h('h3', null, '这一版引用的日记 ', h('span', { className: 'fy-count' }, version.ids.length)), sourceRows(version.ids)),
+            h('p', { className: 'fy-foot-note', key: 'foot' }, '回望是草稿，保留当时的想法，不改日记。')];
+          margin = [h('section', { key: 'history' }, h('h3', null, '修订历史'), item.versions.map((v, index) =>
+            h('div', { key: index, className: `fy-history${index === versionIndex ? ' fy-history-current' : ''}` },
+              h('button', { type: 'button', 'data-history-version': index, 'aria-pressed': index === versionIndex, onClick: () => openVersion(index) },
+                versionLabel(v, index), index === versionIndex ? '　正在读' : ''),
+              h('small', null, v.stage, '　', v.kind),
+              h('p', null, '引用 ', v.ids.map((id) => dateLabel(byId.get(id)?.date)).join('、')))),
+          h('p', { className: 'fy-hint' }, '按版本顺序排列。')),
+          h('section', { key: 'group' }, h('h3', null, '整理位置'), h('p', null, groupLabel(item.group)),
+            item.group !== 0 && h('p', { className: 'fy-hint' }, '重温、串联、沉淀'))];
+        }
+        return h('section', { className: 'fy-reading', 'aria-label': '阅读正文', 'aria-busy': busy === item.id }, header,
+          h('div', { className: 'fy-reading-body', 'data-scroll': 'reading', ref: attachReading }, h('article', { className: 'fy-page', key: `${view.tab}:${item.id}` }, page),
+            h('aside', { className: 'fy-margin', 'aria-label': '关联与历史' }, margin)));
+      }
 
-          // ── 日记 ──
-          h(
-            Section,
-            { title: '最近的事' },
-            diary.length === 0
-              ? h(Empty, { text: '还没有日记。多聊几句，我就会有东西可记。' })
-              : diary.map((e) => h(Entry, { key: e.id, entry: e, onForget: forget, busy: busy === e.id })),
-          ),
-
-          // 「我最近常说的」2026-10-27 整栏下线（见上面）。
-
-          // ── 带走 ──
-          h(
-            Section,
-            { title: '档案' },
-            h(
-              'a',
-              {
-                href: `${API}/export`,
-                download: '',
-                style: { ...linkStyle(C.brand), fontSize: 13 },
-              },
-              '导出档案（.dshpack）',
-            ),
-            h(
-              'p',
-              { style: { margin: '10px 0 0', fontSize: 12, lineHeight: 1.7, color: C.text2 } },
-              '它就是一个普通文件夹，在 ~/.dsh/feiyu-notes/。可以直接打开、改、拷走。',
-            ),
-          ),
-        ),
-      );
+      const facts = d.facts || {};
+      const meta = [`本地存储 · ${d.count || 0} 条日记`];
+      if (facts.days > 0) meta.push(`认识 ${facts.days} 天`);
+      if (facts.nickname) meta.push(`他管我叫“${facts.nickname}”`);
+      if (d.degraded) meta.push('档案只读');
+      return h('div', { className: 'feiyu-reader', 'data-feiyu-reader': true,
+        onKeyDown: (event) => { if (event.key === 'Escape' && view.detail) changeView({ detail: false, focus: 'list', id: item?.id || null }); } },
+      h('style', null, CSS),
+      h('header', { className: 'fy-top' }, h('div', { className: 'fy-brand' }, h('div', { className: 'fy-fish' }, h(Icon, { size: 29, active: true })),
+        h('div', null, h('h1', null, '肥鱼日记'), h('p', { className: 'fy-meta' }, meta.join(' · ')))),
+      h('div', { className: 'fy-tools' }, h('button', { type: 'button', className: 'fy-text-button', 'data-action': 'refresh',
+        disabled: refreshing || Boolean(busy), onClick: refresh }, refreshing ? '正在刷新…' : '刷新'),
+      h('a', { href: `${API}/export`, download: '', 'data-action': 'export' }, '导出档案'))),
+      h('nav', { className: 'fy-nav', 'aria-label': '内容分类' }, [['diary', '日记', diary.length], ['hand', '手记', handNotes.length], ['review', '回望', reviews.length]].map(([tab, label, count]) =>
+        h('button', { type: 'button', key: tab, 'data-tab': tab, 'aria-current': view.tab === tab ? 'page' : undefined,
+          onClick: () => changeView(emptyView(tab)) }, label, h('span', { className: 'fy-count' }, count)))),
+      h('div', { className: 'fy-alerts' },
+        phase === 'loading' && h('p', { className: 'fy-notice', role: 'status' }, '翻档案…'),
+        error && h('div', { className: 'fy-notice fy-error', role: 'alert' }, error, ' ',
+          h('button', { type: 'button', className: 'fy-text-button', onClick: refresh, disabled: refreshing }, '再试一次')),
+        data && d.ready === false && h('p', { className: 'fy-notice', role: 'status' }, '档案尚未就绪，可以稍后刷新。'),
+        d.degraded && h('p', { className: 'fy-notice' }, '档案处于只读状态，仍可阅读和导出。'),
+        d.handNotesError && h('p', { className: 'fy-notice', role: 'status' }, '手记暂时读不到，不影响阅读日记。'),
+        d.reviewsError && h('p', { className: 'fy-notice', role: 'status' }, '回望暂时读不到，不影响阅读日记。')),
+      data && h('main', { className: `fy-shell${view.detail ? ' fy-detail' : ''}`, 'data-detail': view.detail },
+        h('aside', { className: 'fy-catalog', 'aria-label': '条目列表' },
+          h('div', { className: 'fy-filter' }, h('label', { className: 'fy-search' },
+            h('span', { 'aria-hidden': true }, '⌕'), h('input', { type: 'search', value: view.query, 'data-filter': 'search',
+              'aria-label': view.tab === 'review' ? '搜索回望或来源正文' : view.tab === 'hand' ? '搜索手记正文' : '搜索日记正文或关键词',
+              placeholder: view.tab === 'review' ? '搜回望、来源正文' : view.tab === 'hand' ? '搜手记正文' : '搜正文、关键词',
+              ref: (element) => focusElement(element, 'search'),
+              onChange: (event) => changeView({ query: event.target.value, id: null, version: null, returnReview: null }) })),
+          h('div', { className: 'fy-dates' }, ['from', 'to'].map((key) => h('label', { key }, key === 'from' ? '从' : '到',
+            h('input', { type: 'date', value: view[key], disabled: view.tab === 'hand', 'data-filter': key,
+              'aria-label': key === 'from' ? '开始日期' : '结束日期', onChange: (event) => changeView({ [key]: event.target.value, id: null, version: null, returnReview: null }) })))),
+          view.tab === 'hand' && h('p', { className: 'fy-hint' }, '原短笺没有日期，按文件倒序排列。'),
+          view.tab === 'review' && h('p', { className: 'fy-hint' }, '日期筛选对应来源日记。'),
+          view.from && view.to && view.from > view.to && h('p', { className: 'fy-hint', role: 'status' }, '开始日期应不晚于结束日期。'),
+          h('div', { className: 'fy-chips', 'aria-label': '筛选类型' }, filters.map(([value, label]) =>
+            h('button', { type: 'button', key: value, className: 'fy-chip', 'data-type': value, 'aria-pressed': view.type === value,
+              onClick: () => changeView({ type: value, id: null, version: null, returnReview: null }) }, label)))),
+        h('div', { className: 'fy-list-meta' }, h('span', { role: 'status', 'aria-live': 'polite' }, `${found.length} 条${view.tab === 'review' ? '回望' : view.tab === 'hand' ? '手记' : '记录'}`),
+          h('button', { type: 'button', className: 'fy-text-button', 'data-action': 'reset-filters', onClick: () => changeView({ ...emptyView(view.tab), focus: 'search' }) }, '重置筛选')),
+        h('div', { className: 'fy-list', 'data-scroll': 'list', ref: attachList,
+          onScroll: (event) => { if (event.currentTarget.clientHeight > 0) scroll.current.listTop = event.currentTarget.scrollTop; } },
+          auxiliaryError ? h('div', { className: 'fy-empty' }, '暂时读不到这部分，稍后刷新。')
+          : found.length ? found.map((row) => h('button', { key: row.id, type: 'button', className: 'fy-entry', 'data-entry': row.id,
+            'aria-current': item?.id === row.id ? 'true' : undefined,
+            ref: (element) => { if (item?.id === row.id) focusElement(element, 'list'); },
+            onClick: () => changeView({ id: row.id, version: null, detail: true, returnReview: null, focus: 'title' }) },
+          h('span', { className: 'fy-entry-top' }, h('span', null, view.tab === 'review' ? `来源 ${sourceDates(row).map((date) => dateLabel(date)).join('、') || '未注明日期'}` : dateLabel(row.date)),
+            view.tab === 'review' ? h(Badge, { status: row.status }) : row.kind === 'note' && h(Badge, { text: '随手记' })),
+          h('span', { className: 'fy-entry-title' }, excerpt(currentVersion(row).text)),
+          h('span', { className: 'fy-entry-copy' }, currentVersion(row).text)))
+            : h('div', { className: 'fy-empty' }, rows.length ? '没有找到这段记录。' : view.tab === 'hand' ? '还没有手记。' : view.tab === 'review' ? '还没有回望草稿。' : '还没有日记。多聊几句，我就会有东西可记。'))),
+        renderReading()),
+      h('footer', { className: 'fy-bottom' }, h('p', null, '导出为 .dshpack，不含手写手记和回望草稿。'),
+        d.diagnostics && h('details', { className: 'fy-diagnostics', 'data-action': 'diagnostics' }, h('summary', null, '运行诊断'),
+          h('pre', null, JSON.stringify(d.diagnostics, null, 2)))));
     }
-
-    /* ───────────────────────── 注册 ───────────────────────── */
 
     function apply(ctx) {
-      // 侧栏图标。用**自己的 id** —— 复用别人的 id 会顶掉人家的格子。
-      // order 40：排在插件市场(0)和上下文洞察(20)后面，当老三。
-      ctx.slots.inject('sidebar.panellist', () =>
-        ctx.slots.register(
-          { name: 'sidebar.panellist', id: PANEL_ID, order: 40, label: () => '肥鱼日记' },
-          Icon,
-        ),
-      );
-
-      // 主面板。key 必须与侧栏的 id 一致 —— 侧栏按钮就是靠这个 key 找面板的。
-      ctx.slots.inject('main', () =>
-        ctx.slots.register({ name: 'main', key: PANEL_ID }, Panel),
-      );
+      ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
+        { name: 'sidebar.panellist', id: PANEL_ID, order: 40, label: () => '肥鱼日记' }, Icon));
+      ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, Panel));
     }
-
     return { name: 'feiyu-notes', inject: ['slots'], apply };
   },
 });

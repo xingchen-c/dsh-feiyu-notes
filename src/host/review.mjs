@@ -5,7 +5,7 @@ import { entryRef, validSource } from '../core/archive.mjs';
 import { REVIEW_COMMANDS, SUPPRESS_RE } from '../core/gate.mjs';
 import { scrub } from '../core/privacy.mjs';
 import { findReviewEvidence } from '../core/review-search.mjs';
-import { draftKey, KINDS, latest, prune, validateDrafts, visibleNotes } from './review-drafts.mjs';
+import { draftKey, KINDS, latest, missingDate, prune, validateDrafts, visibleNotes } from './review-drafts.mjs';
 import { traceDiary } from './review-trace.mjs';
 
 const FILE = 'review/progress.json';
@@ -30,6 +30,30 @@ async function readState(dir, name) {
     if (err.code !== 'ENOENT') throw err;
     return { state: { groups: [] } };
   }
+}
+
+// 只裁剪这次读取的副本，不推进遍次，也不把来源指纹和整理凭据发给面板。
+export async function panelReviews(dir, entries) {
+  const { state } = await readState(dir, FILE);
+  const diary = new Map(entries.map(e => [e.id, e]));
+  prune(state, diary);
+  const reviews = [];
+  function collect(drafts, group) {
+    for (const draft of drafts) {
+      const versions = [draft, ...(draft.revisions ?? [])].map(({ kind, stage, ids, text }) => ({
+        kind, stage, ids, text: scrub(text, { thirdParty: false }).text,
+      }));
+      const current = versions.at(-1);
+      let status = 'active';
+      if (draft.needsReview || missingDate(current.text, current.ids.map(id => diary.get(id).date))) status = 'needsReview';
+      else if (current.kind === '撤回') status = 'withdrawn';
+      const id = draftKey(group, { text: draft.text, ids: draft.ids });
+      reviews.push({ id, group, status, versions });
+    }
+  }
+  collect(state.overview?.final ?? [], 0);
+  state.groups.forEach((g, i) => collect(g.drafts, i + 1));
+  return reviews;
 }
 
 // 交给宿主与本次档案变更一起写入和回滚，旧备份也不能绕过「忘掉」。

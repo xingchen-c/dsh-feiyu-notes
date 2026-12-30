@@ -38,7 +38,7 @@ import {
 // 原来的 evaluateGate 那套关键词闸门拆了（见 turn-stopping 里的注释）。
 // SUPPRESS_RE 留着 —— "别记"是用户的控制，不是启发式。
 import { SUPPRESS_RE } from '../core/gate.mjs';
-import { reconcileReview, registerReview, reviewCommand } from './review.mjs';
+import { panelReviews, reconcileReview, registerReview, reviewCommand } from './review.mjs';
 import { buildIndex, searchScores, topHitScores, recallWithLinks, sceneExperiences, selectRecallPool, queryHasSubstance, looksLikeWork, parseTimeHint, DEFAULT_RECALL_OPTIONS } from '../core/recall.mjs';
 import { overlap } from '../core/keywords.mjs';
 import { scrub } from '../core/privacy.mjs';
@@ -46,7 +46,7 @@ import { diaryBody, renderMemoryBlock, DEFAULT_BUDGET } from '../core/persona.mj
 import { calendarDaysBetween, softWhen, dayLabel } from '../core/timeline.mjs';
 import { renderDiaryFile } from '../core/render-diary.mjs';
 import { buildJudgeInput, parseVerdict, JUDGE_MAX_TOKENS } from '../core/judge.mjs';
-import { selectHandNotes, HANDNOTE_FILE, HANDNOTE_TEMPLATE } from '../core/handnote.mjs';
+import { parseHandNote, selectHandNotes, HANDNOTE_FILE, HANDNOTE_TEMPLATE } from '../core/handnote.mjs';
 import {
   buildConsolidationInput,
   parseConsolidation,
@@ -2047,25 +2047,42 @@ export function apply(ctx, rawConfig) {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   }
 
-  /**
-   * 面板要的那一份状态。
-   *
-   * **只挑界面用得上的字段**，不把整个档案倒出去 —— 注入用的
-   * keywords 索引之类的东西对界面没有意义，多传只是多暴露。
-   */
-  function panelState() {
+  async function panelState() {
+    await writeChain;
+    const entries = archive.diary;
     const rel = archive.relationship ?? {};
     const since = archive.manifest?.created_at;
+    // 短笺和回望各自可用；任一文件读坏都不能挡住日记，也不向客户端回传异常路径。
+    const extra = { handNotes: [], reviews: [] };
+    try {
+      const raw = await readFile(path.join(archiveDirectory, HANDNOTE_FILE), 'utf8');
+      const notes = parseHandNote(raw, Infinity);
+      extra.handNotes = notes.map((text, i) => ({
+        id: `hand-${notes.length - i}`, text: scrub(text, { thirdParty: false }).text,
+      }));
+    } catch (err) {
+      if (err.code !== 'ENOENT') extra.handNotesError = true;
+    }
+    try {
+      extra.reviews = await panelReviews(archiveDirectory, entries);
+    } catch {
+      extra.reviewsError = true;
+    }
     return {
       ok: true,
       ready,
       degraded,
       diagnostics,
-      count: archive.diary.length,
-      diary: archive.diary
+      ...extra,
+      count: entries.length,
+      diary: entries
         .map((e) => ({
           id: e?.id ?? '',
           text: e?.text ?? '',
+          date: e.date,
+          keywords: e.keywords ?? [],
+          quote: e.cue?.quote,
+          link: e.link && { id: e.link.id, type: e.link.type },
           kind: e?.kind ?? 'chat',
           tags: e?.tags ?? [],
           created_at: e?.created_at ?? 0,
@@ -2110,7 +2127,7 @@ export function apply(ctx, rawConfig) {
           handler: async (req, res) => {
             if (req.method !== 'GET') return panelReply(res, 405, { ok: false, error: 'method' });
             await loadPromise;
-            return panelReply(res, 200, panelState());
+            return panelReply(res, 200, await panelState());
           },
         },
         {

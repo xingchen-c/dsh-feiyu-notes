@@ -82,9 +82,10 @@ export const HANDNOTE_TEMPLATE = `# 手记
  *     第一版模板用 `- ` 写说明，结果那几行说明**真的被当成手记注入了**。
  *
  * @param {string} text 手记文件的原始内容
+ * @param {number} [maxLineChars] 面板读全文，注入仍按默认长度截断
  * @returns {string[]} 从新到旧排列的条目（文件里越靠下的越新）
  */
-export function parseHandNote(text) {
+export function parseHandNote(text, maxLineChars = MAX_LINE_CHARS) {
   if (typeof text !== 'string' || text.trim() === '') return [];
   const out = [];
   let inFence = false;
@@ -99,7 +100,7 @@ export function parseHandNote(text) {
     let content = line.slice(2).trim();
     // 纯符号的占位行（"- "、"- -"）不算内容
     if (content === '' || !/[\p{L}\p{N}]/u.test(content)) continue;
-    if (content.length > MAX_LINE_CHARS) content = `${content.slice(0, MAX_LINE_CHARS)}…`;
+    if (content.length > maxLineChars) content = `${content.slice(0, maxLineChars)}…`;
     out.push(content);
   }
   // 文件是往下追加的，所以越靠后越新。记忆要"最近的在最上面"。

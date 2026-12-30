@@ -2535,6 +2535,91 @@ test('panel: GET /state 给出界面要的字段，且按时间倒序', async ()
   }, { seed: makeSeed() });
 });
 
+test('panel: 手记读完整原文、日记保留类型和关联，附加文件损坏时仍可看日记', async () => {
+  const seed = makeSeed();
+  const [first, last] = seed.diary;
+  first.kind = 'note';
+  last.keywords = ['旧书'];
+  last.text = '聊起小说时，他说「先看完再聊」。';
+  last.cue = { scene: '小说', quote: '先看完再聊' };
+  last.link = { type: 'followup', ...entryRef(first) };
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const state = async () => JSON.parse((await h.callRoute('/feiyu-notes/state')).body);
+    const dir = dataDirFor(home);
+    const noteFile = path.join(dir, '手记.md');
+    const long = '没说完的故事。'.repeat(50);
+    const lines = Array.from({ length: 13 }, (_, i) => `- 短笺${i}`);
+    const secret = 'sk-' + 'x'.repeat(20);
+    const raw = ['```', '- 只是例子', '```', ...lines, `- ${secret}`, `- ${long}`].join('\n');
+    await writeFile(noteFile, raw);
+    const panel = await state();
+    assert.equal(panel.handNotes.length, 15);
+    assert.equal(panel.handNotes[0].text, long);
+    assert.equal(panel.handNotes.at(-1).text, '短笺0');
+    assert.ok(!JSON.stringify(panel).includes(secret));
+    assert.equal(await readFile(noteFile, 'utf8'), raw);
+    assert.equal(panel.diary[1].kind, 'note');
+    assert.equal(panel.diary[0].date, last.date);
+    assert.equal(panel.diary[0].quote, '先看完再聊');
+    assert.equal(panel.diary[1].quote, undefined);
+    assert.deepEqual(panel.diary[0].keywords, ['旧书']);
+    assert.deepEqual(panel.diary[0].link, { id: first.id, type: 'followup' });
+    assert.deepEqual(panel.reviews, []);
+    assert.equal(existsSync(path.join(dir, 'review')), false);
+    await mkdir(path.join(dir, 'review'));
+    await writeFile(path.join(dir, 'review/progress.json'), '{');
+    const broken = await state();
+    assert.equal(broken.reviewsError, true);
+    assert.deepEqual(broken.handNotes, panel.handNotes);
+    assert.deepEqual(broken.diary, panel.diary);
+    await rm(noteFile);
+    await mkdir(noteFile);
+    const unreadable = await state();
+    assert.equal(unreadable.handNotesError, true);
+    assert.deepEqual(unreadable.diary, panel.diary);
+  }, { seed });
+});
+
+test('panel: 回望只读展示原稿、修订、撤回和全局草稿，删除依据后不展示失效版本', async () => {
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    const state = async () => JSON.parse((await h.callRoute('/feiyu-notes/state')).body);
+    const turn = reviewTurn(h, '整理全部手记');
+    const original = { kind: '瞬间', ids: ['d_test_01'], text: '我先写了排序。' };
+    const other = { ...original, text: '我以为他说过语言。' };
+    const first = await turn.ok('review');
+    await turn.ok('reflect', { token: first.token, items: [original, other] });
+    const { notes, token } = await turn.ok('review');
+    const change = { kind: '关联', ids: ['d_test_01', 'd_test_02'], text: '我两次都急着给出答案。' };
+    await turn.ok('revise', { group: 1, key: notes[0].key, ...change });
+    await turn.ok('revise', { group: 1, key: notes[1].key, kind: '撤回', ids: original.ids, text: '没有听清楚。' });
+    await turn.ok('reflect', { token, items: [] });
+    await turn.ok('reflect', { token: (await turn.ok('review')).token, items: [] });
+    const page = await turn.ok('review');
+    await turn.ok('reflect', { token: page.token, items: [], keep: [page.notes[0].key] });
+    const final = await turn.ok('review');
+    await turn.ok('review', { group: 1 });
+    await turn.ok('reflect', { token: final.token, items: [{ ...change, text: '我要先听完。' }] });
+    turn.end();
+    const file = path.join(dataDirFor(home), 'review/progress.json');
+    const before = await readFile(file, 'utf8');
+    const { reviews } = await state();
+    assert.equal(await readFile(file, 'utf8'), before);
+    assert.deepEqual(reviews.map(r => [r.group, r.status]), [[0, 'active'], [1, 'active'], [1, 'withdrawn']]);
+    assert.deepEqual(reviews[1].versions, [{ ...original, stage: '重温' }, { ...change, stage: '修订' }]);
+    assert.equal(reviews[2].versions.at(-1).kind, '撤回');
+    assert.doesNotMatch(JSON.stringify(reviews), /digest|token|sources|session/);
+    assert.equal(await h.provided.get('feiyuMemory').forget('d_test_02'), true);
+    const after = await state();
+    assert.deepEqual(after.reviews.map(r => r.status), ['needsReview', 'withdrawn']);
+    assert.equal(after.reviews[0].id, reviews[1].id);
+    assert.equal(after.reviews[0].versions.length, 1);
+    assert.ok(!JSON.stringify(after.reviews).includes('d_test_02'));
+    assert.equal(h.requests.length, 0);
+  }, { seed: makeSeed() });
+});
+
 test('panel: POST /forget 真的删掉，界面上就没有了', async () => {
   await withHome(async (home) => {
     const h = await seededHarness(home);
