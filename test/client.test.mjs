@@ -95,7 +95,7 @@ function flat(node, out = []) {
 const textOf = (node) => flat(node).join(' ');
 
 /** 在一个假 window 里加载客户端 bundle，拿到插件对象 */
-function loadClient({ react, fetchImpl } = {}) {
+function loadClient({ react, fetchImpl, segmenter = Intl.Segmenter } = {}) {
   const R = react ?? makeStubReact();
   const loaded = [];
   const required = [];
@@ -109,6 +109,7 @@ function loadClient({ react, fetchImpl } = {}) {
     Array,
     Object,
     Promise,
+    Intl: { Segmenter: segmenter },
     fetch: fetchImpl ?? (() => Promise.reject(new Error('测试没给 fetch'))),
     window: {
       __ModuleLoader__: {
@@ -402,10 +403,10 @@ function nodesOf(node, out = []) {
   return out;
 }
 
-async function mountReader(payload = readingPayload(), handler) {
+async function mountReader(payload = readingPayload(), handler, { segmenter } = {}) {
   const react = makeStubReact();
   const requests = [];
-  const { plugin } = loadClient({ react, fetchImpl: (url, options) => {
+  const { plugin } = loadClient({ react, segmenter, fetchImpl: (url, options) => {
     requests.push({ url, options });
     return handler ? handler(url, options) : Promise.resolve({ ok: true, status: 200, json: async () => payload });
   } });
@@ -418,6 +419,12 @@ async function mountReader(payload = readingPayload(), handler) {
   const select = (attribute, value) => nodesOf(tree).find((node) => node.props[attribute] === value);
   const reader = {
     render, settle, requests, select,
+    toggleFilters(open) {
+      const node = select('data-action', 'refine');
+      assert.ok(node, '当前分类提供可折叠筛选');
+      node.props.onToggle({ currentTarget: { open } });
+      return render();
+    },
     all: (attribute) => nodesOf(tree).filter((node) => attribute in node.props),
     text: () => textOf(tree),
     entries: () => nodesOf(tree).filter((node) => 'data-entry' in node.props).map((node) => node.props['data-entry']),
@@ -456,6 +463,127 @@ test('client reading: 五个平级页签按真实分类独立计数，标题从�
   assert.equal(ui.select('data-action', 'export').props.href, '/feiyu-notes/export');
   assert.equal(ui.select('data-action', 'export').props.download, '');
   assert.match(ui.text(), /不含手写笺和回望草稿/);
+});
+
+test('client layout: 五页签列表预览接续标题，单句不重复，正文完整保留', async () => {
+  const ui = await mountReader(essayPayload());
+  for (const [tab, id, continuation] of [
+    ['diary', 'd2', '我们沿着码头走回去。'],
+    ['hand', 'h2', '留到明天读。'],
+    ['note', 'n1', null],
+    ['essay', 'e1', '修订后又补上了晚风。'],
+    ['review', 'r1', '雨停以后有了下文。'],
+  ]) {
+    ui.click('data-tab', tab);
+    const row = ui.select('data-entry', id);
+    const copy = nodesOf(row).find((node) => node.props.className === 'fy-entry-copy');
+    if (continuation) assert.equal(textOf(copy), continuation);
+    else assert.equal(copy, undefined, '只有一句时不再重复同一段原文');
+    ui.click('data-entry', id);
+    assert.match(ui.reading(), new RegExp(continuation || '随手写下：明天带伞。'));
+  }
+});
+
+test('client layout: 长标题与续接预览不拆开家庭、肤色、职业和旗帜 emoji', async () => {
+  const payload = readingPayload();
+  const beginning = '字'.repeat(27) + '👨‍👩‍👧‍👦';
+  const continuation = '👩🏽‍💻🇨🇳后面的原文。';
+  payload.diary[0].text = beginning + continuation;
+  const ui = await mountReader(payload);
+  const row = ui.select('data-entry', 'd2');
+  assert.equal(textOf(nodesOf(row).find((node) => node.props.className === 'fy-entry-title')), beginning + '…');
+  assert.equal(textOf(nodesOf(row).find((node) => node.props.className === 'fy-entry-copy')), continuation);
+  assert.equal(textOf(ui.select('className', 'fy-body-copy')), beginning + continuation);
+});
+
+test('client layout: 500 篇长文的列表标题与预览共用解析，字符簇迭代到标题上限即停止', async () => {
+  let calls = 0;
+  let characters = 0;
+  class CountingSegmenter extends Intl.Segmenter {
+    segment(text) {
+      calls++;
+      const segments = super.segment(text);
+      return { *[Symbol.iterator]() {
+        for (const part of segments) { characters++; yield part; }
+      } };
+    }
+  }
+  const payload = { diary: Array.from({ length: 500 }, (_, index) => ({
+    id: `long-${index}`, date: '2026-01-12', kind: 'chat', text: '长'.repeat(2000) + '末尾原文。',
+  })) };
+  const ui = await mountReader(payload, undefined, { segmenter: CountingSegmenter });
+  assert.equal(ui.entries().length, 500);
+  assert.ok(calls <= 502, `每条列表只解析一次，另有当前正文标题：实际 ${calls} 次`);
+  assert.ok(characters <= calls * 29, `不为标题拆分全文：实际迭代 ${characters} 个字符簇`);
+  assert.match(ui.reading(), /末尾原文。/);
+});
+
+test('client layout: 日期和状态默认收起，搜索在折叠区外，生效条件收起后仍有标识', async () => {
+  const ui = await mountReader();
+  assert.equal(ui.select('data-action', 'refine').type, 'details');
+  assert.equal(ui.select('data-action', 'refine').props.open, false);
+  assert.equal(nodesOf(ui.select('data-action', 'refine')).some((node) => node.props['data-filter'] === 'search'), false);
+  assert.ok(ui.select('data-filter', 'search'));
+  ui.toggleFilters(true);
+  assert.equal(ui.select('data-action', 'refine').props.open, true);
+  ui.input('from', '2026-01-12');
+  ui.toggleFilters(false);
+  assert.match(textOf(ui.select('data-action', 'refine-summary')), /日期筛选 已筛选/);
+  assert.deepEqual(ui.entries(), ['d2']);
+  ui.click('data-action', 'reset-filters');
+  assert.equal(ui.select('data-action', 'refine').props.open, false);
+  assert.doesNotMatch(textOf(ui.select('data-action', 'refine-summary')), /已筛选/);
+  assert.deepEqual(ui.entries(), ['d2', 'd1']);
+  ui.click('data-tab', 'review');
+  ui.toggleFilters(true);
+  ui.click('data-type', 'needsReview');
+  ui.toggleFilters(false);
+  assert.match(textOf(ui.select('data-action', 'refine-summary')), /日期与状态 已筛选/);
+  assert.deepEqual(ui.entries(), ['r2']);
+  ui.click('data-tab', 'essay');
+  assert.equal(ui.select('data-action', 'refine').props.open, false);
+  assert.doesNotMatch(textOf(ui.select('data-action', 'refine-summary')), /已筛选/);
+  ui.click('data-tab', 'hand');
+  assert.equal(ui.select('data-action', 'refine'), undefined);
+});
+
+test('client layout: 回望引用往返恢复折叠状态及条件，重置关闭筛选并清除条件', async () => {
+  const ui = await mountReader();
+  ui.click('data-tab', 'review');
+  ui.toggleFilters(true);
+  ui.input('to', '2026-01-12');
+  ui.click('data-type', 'active');
+  ui.click('data-version', 0);
+  ui.toggleFilters(false);
+  ui.click('data-source', 'd1');
+  assert.equal(ui.select('data-action', 'refine').props.open, false);
+  assert.doesNotMatch(textOf(ui.select('data-action', 'refine-summary')), /已筛选/);
+  ui.click('data-action', 'return-review');
+  assert.equal(ui.select('data-action', 'refine').props.open, false);
+  assert.match(textOf(ui.select('data-action', 'refine-summary')), /已筛选/);
+  assert.equal(ui.select('data-filter', 'to').props.value, '2026-01-12');
+  assert.equal(ui.select('data-version', 0).props['aria-pressed'], true);
+  ui.toggleFilters(true);
+  ui.click('data-source', 'd1');
+  ui.click('data-action', 'return-review');
+  assert.equal(ui.select('data-action', 'refine').props.open, true, '展开阅读来源后返回仍保持展开');
+  ui.click('data-action', 'reset-filters');
+  assert.equal(ui.select('data-action', 'refine').props.open, false);
+  assert.equal(ui.select('data-type', 'all').props['aria-pressed'], true);
+  assert.equal(ui.select('data-filter', 'to').props.value, '');
+});
+
+test('client layout: 回望状态与来源日期分行，所有来源日期仍可阅读', async () => {
+  const ui = await mountReader();
+  ui.click('data-tab', 'review');
+  const row = ui.select('data-entry', 'r1');
+  const top = nodesOf(row).find((node) => node.props.className === 'fy-entry-top');
+  const sources = nodesOf(row).find((node) => node.props.className === 'fy-entry-sources');
+  assert.match(textOf(top), /第 1 组 草稿/);
+  assert.doesNotMatch(textOf(top), /来源|01 \/ 05|01 \/ 12/);
+  assert.equal(textOf(sources), '来源 01 / 05、01 / 12');
+  const missing = ui.select('data-entry', 'r3');
+  assert.match(textOf(missing), /来源 未注明日期/);
 });
 
 test('client reading: 日记页包含普通日记类型，随手记页只包含 note', async () => {
@@ -660,7 +788,7 @@ test('client reading: 五页签切换不带入搜索、日期或回望状态，�
   for (const [tab, entries, query, date, filtered] of cases) {
     ui.click('data-tab', tab);
     assert.deepEqual(ui.entries(), entries);
-    for (const key of ['search', 'from', 'to']) assert.equal(ui.select('data-filter', key).props.value, '');
+    for (const key of ['search', ...(tab === 'hand' ? [] : ['from', 'to'])]) assert.equal(ui.select('data-filter', key).props.value, '');
     assert.equal(ui.all('data-type').length, tab === 'review' ? 5 : 0);
     ui.input('search', query);
     if (date) {
@@ -798,8 +926,8 @@ test('client reading: 手写笺仅改显示名，按后端文件倒序展示，�
   ui.click('data-tab', 'hand');
   assert.equal(textOf(ui.select('data-tab', 'hand')), '手写笺 2');
   assert.deepEqual(ui.entries(), ['h2', 'h1']);
-  assert.equal(ui.select('data-filter', 'from').props.disabled, true);
-  assert.equal(ui.select('data-filter', 'to').props.disabled, true);
+  assert.equal(ui.select('data-filter', 'from'), undefined, '没有日期的手写笺不占用日期筛选空间');
+  assert.equal(ui.select('data-filter', 'to'), undefined);
   assert.match(ui.reading(), /未注明日期/);
   assert.match(ui.reading(), /来自 手记.md/);
   assert.match(ui.reading(), /新写的一张短笺/);
@@ -906,7 +1034,7 @@ test('client reading: 窄面板有详情、返回列表和 Escape，焦点目标
   ui.select('data-feiyu-reader', true).props.onKeyDown({ key: 'Escape' });
   ui.render();
   assert.ok(ui.select('data-detail', false));
-  assert.match(SRC, /@container\(max-width:680px\)/);
+  assert.match(SRC, /@container\(max-width:880px\)/);
   assert.match(SRC, /prefers-reduced-motion:no-preference/);
 });
 

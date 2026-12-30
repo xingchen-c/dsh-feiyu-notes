@@ -18,7 +18,7 @@ window.__ModuleLoader__.load({
         --fy-muted: color-mix(in srgb, var(--dsw-alias-label-primary) 82%, var(--dsw-alias-bg-base));
         --fy-accent: var(--dsw-alias-brand-primary);
         --fy-error: var(--dsw-alias-state-error-primary);
-        --fy-reading: "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+        --fy-reading: "HarmonyOS Sans SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
         display: flex;
         flex-direction: column;
         height: 100%;
@@ -27,12 +27,14 @@ window.__ModuleLoader__.load({
         min-width: 0;
         overflow: hidden;
         container-type: inline-size;
+        color-scheme: light;
         background: var(--fy-bg);
         color: var(--fy-ink);
         font: 15px/1.6 var(--fy-reading);
         letter-spacing: normal;
       }
       .feiyu-reader * { box-sizing: border-box; }
+      [data-ds-dark-theme] .feiyu-reader, .feiyu-reader[data-ds-dark-theme] { color-scheme: dark; }
       .feiyu-reader :where(button, input) { font: inherit; color: inherit; }
       .feiyu-reader button { cursor: pointer; border: 0; }
       .feiyu-reader button:disabled { cursor: default; opacity: .5; }
@@ -46,7 +48,7 @@ window.__ModuleLoader__.load({
       .feiyu-reader a { color: var(--fy-accent); }
 
       .fy-top {
-        width: 100%; max-width: 1500px; margin: 0 auto; padding: 28px 38px 0;
+        width: 100%; max-width: 1500px; margin: 0 auto; padding: 24px 32px 0;
         display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 16px;
       }
       .fy-brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
@@ -61,16 +63,16 @@ window.__ModuleLoader__.load({
       .fy-tools button, .fy-tools a { white-space: nowrap; }
       .fy-text-button { background: none; padding: 0; color: var(--fy-accent) !important; }
       .fy-nav {
-        width: 100%; max-width: 1500px; margin: 23px auto 0; padding: 0 38px;
+        width: 100%; max-width: 1500px; margin: 18px auto 0; padding: 0 32px;
         display: flex; flex: 0 0 auto; flex-wrap: wrap; gap: 0 29px;
       }
       .fy-nav button {
         display: flex; flex: 0 0 auto; align-items: center; gap: 9px; background: none; color: var(--fy-ink); white-space: nowrap;
-        padding: 9px 4px 14px; border-bottom: 3px solid transparent; font-size: 15px;
+        padding: 9px 4px 12px; border-bottom: 3px solid transparent; font-size: 15px;
       }
       .fy-nav button[aria-current=page] { color: var(--fy-ink); border-bottom-color: var(--fy-accent); font-weight: 600; }
       .fy-count { font-size: 13px; font-weight: 400; background: var(--fy-soft); border-radius: 4px; padding: 0 6px; color: var(--fy-ink); }
-      .fy-alerts { width: calc(100% - 76px); max-width: 1424px; max-height: 25%; flex: 0 0 auto; overflow: auto; margin: 12px auto; }
+      .fy-alerts { width: calc(100% - 64px); max-width: 1436px; max-height: 25%; flex: 0 0 auto; overflow: auto; margin: 12px auto; }
       .fy-alerts:empty { display: none; }
       .fy-notice { padding: 11px 14px; background: var(--fy-soft); border-left: 2px solid var(--fy-accent); color: var(--fy-ink); font-size: 14px; line-height: 1.7; margin-bottom: 12px !important; overflow-wrap: anywhere; }
       .fy-alerts > :last-child { margin-bottom: 0 !important; }
@@ -78,8 +80,8 @@ window.__ModuleLoader__.load({
 
       /* 最小高度必须逐层放开，列表长度才不会撑大宿主面板。 */
       .fy-shell {
-        width: calc(100% - 76px); max-width: 1424px; margin: 0 auto 18px; flex: 1 1 0;
-        display: grid; grid-template-columns: 290px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
+        width: calc(100% - 64px); max-width: 1436px; margin: 0 auto 16px; flex: 1 1 0;
+        display: grid; grid-template-columns: 310px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
         min-height: 0; min-width: 0; overflow: hidden;
         border: 1px solid var(--fy-line); border-radius: 0 15px 15px 15px; background: var(--fy-paper);
       }
@@ -87,19 +89,22 @@ window.__ModuleLoader__.load({
         display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden;
         border-right: 1px solid var(--fy-line); background: var(--fy-bg);
       }
-      .fy-filter { padding: 24px 20px 17px; flex: 0 0 auto; border-bottom: 1px solid var(--fy-line); }
-      .fy-search { display: flex; align-items: center; gap: 8px; padding: 0 10px; border: 1px solid var(--fy-line); border-radius: 7px; background: var(--fy-paper); }
+      .fy-filter { display: flex; flex-direction: column; min-height: 0; padding: 20px; flex: 0 0 auto; max-height: 65%; border-bottom: 1px solid var(--fy-line); }
+      .fy-search { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; padding: 0 10px; border: 1px solid var(--fy-line); border-radius: 7px; background: var(--fy-paper); }
       .fy-search input { min-width: 0; width: 100%; border: 0; background: none; padding: 9px 0; font-size: 14px; }
       .fy-search input::placeholder { color: var(--fy-muted); opacity: 1; }
-      .fy-dates { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr)); align-items: center; gap: 8px; margin-top: 12px; color: var(--fy-ink); }
-      .fy-dates label { min-width: 0; font-size: 13px; }
-      .fy-dates input { display: block; width: 100%; min-width: 0; max-width: 100%; padding: 6px 4px; border: 1px solid var(--fy-line); border-radius: 4px; background: var(--fy-paper); font-size: 13px; }
+      .fy-refine { min-height: 0; margin-top: 12px; overflow-y: auto; }
+      .fy-refine summary { position: sticky; top: 0; z-index: 1; cursor: pointer; background: var(--fy-bg); font-size: 14px; line-height: 1.7; }
+      .fy-refine-active { margin-left: 10px; color: var(--fy-accent); }
+      .fy-dates { display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; gap: 8px; margin-top: 12px; color: var(--fy-ink); }
+      .fy-dates label { display: grid; grid-template-columns: 1em minmax(0, 1fr); align-items: center; gap: 10px; min-width: 0; font-size: 13px; }
+      .fy-dates input { display: block; width: 100%; min-width: 0; max-width: 100%; padding: 6px 8px; border: 1px solid var(--fy-line); border-radius: 4px; background: var(--fy-paper); font-size: 14px; }
       .fy-dates input:disabled { opacity: .5; }
       .fy-hint { font-size: 13px; line-height: 1.7; color: var(--fy-muted); margin-top: 9px !important; }
       .fy-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
       .fy-chip { padding: 4px 7px; border-radius: 5px; background: none; font-size: 14px !important; color: var(--fy-ink) !important; white-space: nowrap; }
       .fy-chip[aria-pressed=true] { background: var(--fy-soft); color: var(--fy-accent) !important; font-weight: 600; }
-      .fy-list-meta { display: flex; flex: 0 0 auto; justify-content: space-between; gap: 8px; align-items: center; padding: 14px 21px 5px; font-size: 13px; color: var(--fy-ink); }
+      .fy-list-meta { display: flex; flex: 0 0 auto; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; padding: 14px 21px 8px; font-size: 13px; color: var(--fy-ink); }
       .fy-list {
         position: relative; flex: 1 1 0; min-height: 0; min-width: 0; padding: 6px 10px 18px;
         overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; overflow-anchor: none;
@@ -108,19 +113,21 @@ window.__ModuleLoader__.load({
       .fy-entry[aria-current=true] { background: var(--fy-soft); border-left-color: var(--fy-accent) !important; }
       .fy-entry-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: start; gap: 6px; font-size: 13px; color: var(--fy-ink); }
       .fy-entry-top > span:first-child { flex: 1 1 90px; min-width: 0; overflow-wrap: anywhere; }
-      .fy-entry-title { display: block; font-size: 15px; font-weight: 600; line-height: 1.65; margin: 7px 0 6px; overflow-wrap: anywhere; }
+      .fy-entry-sources { display: block; font-size: 13px; line-height: 1.75; margin-top: 6px; overflow-wrap: anywhere; }
+      .fy-entry-title { display: block; font-size: 15px; font-weight: 600; line-height: 1.75; margin-top: 8px; overflow-wrap: anywhere; }
       .fy-entry-copy { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: var(--fy-ink); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+      .fy-entry-title + .fy-entry-copy { margin-top: 6px; }
       .fy-badge { display: inline-block; flex-shrink: 0; padding: 1px 7px; border-radius: 4px; background: var(--fy-soft); color: var(--fy-accent); font: 13px/1.7 var(--fy-reading); white-space: nowrap; }
       .fy-badge-muted { color: var(--fy-muted); }
 
       .fy-reading { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
-      .fy-reading-head { display: flex; flex: 0 0 auto; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 21px 30px; border-bottom: 1px solid var(--fy-line); font-size: 13px; color: var(--fy-ink); }
+      .fy-reading-head { display: flex; flex: 0 0 auto; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px 18px; padding: 16px 28px; border-bottom: 1px solid var(--fy-line); font-size: 13px; color: var(--fy-ink); }
       .fy-back-list { display: none; }
       .fy-reading-body {
-        display: grid; grid-template-columns: minmax(0, 1fr) 244px; flex: 1 1 0; min-height: 0; min-width: 0;
+        display: grid; grid-template-columns: minmax(0, 1fr) 260px; flex: 1 1 0; min-height: 0; min-width: 0;
         overflow: auto; overscroll-behavior: contain; overflow-anchor: none;
       }
-      .fy-page { padding: 43px 38px 44px; min-width: 0; }
+      .fy-page { width: 100%; max-width: 48rem; margin: 0 auto; padding: 34px 32px 40px; min-width: 0; }
       .fy-page h2 { font-family: var(--fy-reading); color: var(--fy-ink); font-size: 26px; line-height: 1.5; letter-spacing: normal; font-weight: 600; margin: 13px 0 22px; overflow-wrap: anywhere; }
       .fy-dateline { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 14px; color: var(--fy-ink); }
       .fy-body-copy { font-family: var(--fy-reading); color: var(--fy-ink); font-size: 17px; line-height: 1.85; letter-spacing: normal; max-width: 38em; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -128,7 +135,8 @@ window.__ModuleLoader__.load({
       .fy-keywords { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 27px; }
       .fy-keyword { padding: 0; background: none; color: var(--fy-ink) !important; font-size: 14px !important; border-bottom: 1px solid var(--fy-line) !important; overflow-wrap: anywhere; }
       .fy-foot-note { font-size: 13px; color: var(--fy-muted); margin-top: 30px !important; line-height: 1.7; }
-      .fy-margin { border-left: 1px solid var(--fy-line); background: var(--fy-bg); padding: 29px 21px; min-width: 0; overflow-wrap: anywhere; }
+      .fy-margin { border-left: 1px solid var(--fy-line); background: var(--fy-bg); padding: 30px 24px; min-width: 0; overflow-wrap: anywhere; }
+      .fy-margin > section { min-width: 0; }
       .fy-margin h3 { display: flex; justify-content: space-between; gap: 8px; font-size: 15px; font-weight: 600; margin-bottom: 12px; }
       .fy-margin p { font-size: 14px; line-height: 1.75; }
       .fy-margin section+section { margin-top: 30px; }
@@ -140,10 +148,10 @@ window.__ModuleLoader__.load({
       .fy-side-label { display: block; font-size: 13px; color: var(--fy-accent); margin-top: 8px; }
       .fy-sources { margin-top: 34px; border-top: 1px solid var(--fy-line); padding-top: 20px; }
       .fy-sources h3 { font-size: 14px; font-weight: 500; margin-bottom: 5px; }
-      .fy-source-row { display: flex; gap: 10px; align-items: start; padding: 12px 0; border-bottom: 1px solid var(--fy-line); }
+      .fy-source-row { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: start; padding: 14px 0; border-bottom: 1px solid var(--fy-line); }
       .fy-source-row:last-child { border: 0; }
-      .fy-source-day { flex: 0 0 58px; font-size: 13px; color: var(--fy-ink); padding-top: 2px; }
-      .fy-source-row button { min-width: 0; background: none; padding: 0; text-align: left; font-size: 14px; line-height: 1.75; overflow-wrap: anywhere; }
+      .fy-source-day { flex: 0 0 auto; font-size: 13px; color: var(--fy-ink); padding-top: 2px; }
+      .fy-source-row button { flex: 1 1 220px; min-width: 0; background: none; padding: 0; text-align: left; font-size: 14px; line-height: 1.75; overflow-wrap: anywhere; }
       .fy-quote summary { cursor: pointer; font-size: 14px; color: var(--fy-ink); }
       .fy-quote blockquote { margin: 16px 0 0; padding-left: 15px; border-left: 2px solid var(--fy-line); color: var(--fy-ink); font: 17px/1.85 var(--fy-reading); white-space: pre-wrap; overflow-wrap: anywhere; }
       .fy-versions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 20px; }
@@ -153,7 +161,7 @@ window.__ModuleLoader__.load({
       .fy-history:before { content: ""; position: absolute; width: 7px; height: 7px; border: 2px solid var(--fy-line); border-radius: 50%; background: var(--fy-paper); left: -4px; top: 5px; }
       .fy-history-current:before { background: var(--fy-accent); border-color: var(--fy-accent); }
       .fy-history button { background: none; padding: 0; text-align: left; color: var(--fy-accent); font-size: 14px; }
-      .fy-history small { display: block; font-size: 13px; color: var(--fy-ink); margin-top: 5px; }
+      .fy-history small { display: block; font-size: 13px; line-height: 1.75; color: var(--fy-ink); margin-top: 5px; }
       .fy-history p { font-size: 13px; color: var(--fy-ink); margin-top: 5px; }
       .fy-hand-paper { background-image: none; font-family: var(--fy-reading); color: var(--fy-ink); font-size: 17px; line-height: 1.85; letter-spacing: normal; white-space: pre-wrap; overflow-wrap: anywhere; padding-bottom: 32px; margin-top: 26px; }
       .fy-forget { display: flex; justify-content: flex-end; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 32px; font-size: 14px; }
@@ -165,7 +173,7 @@ window.__ModuleLoader__.load({
       .fy-blank h2 { font: 24px var(--fy-reading); margin-bottom: 12px; }
       .fy-bottom {
         display: flex; flex: 0 0 auto; width: 100%; max-width: 1500px; max-height: 30%; min-width: 0;
-        margin: 0 auto; padding: 0 38px 20px; justify-content: space-between; align-items: start;
+        margin: 0 auto; padding: 0 32px 16px; justify-content: space-between; align-items: start;
         gap: 20px; overflow: auto; font-size: 13px; color: var(--fy-muted);
       }
       .fy-bottom > p { min-width: 0; overflow-wrap: anywhere; }
@@ -173,35 +181,32 @@ window.__ModuleLoader__.load({
       .fy-diagnostics summary { cursor: pointer; color: var(--fy-ink); }
       .fy-diagnostics pre { max-width: 100%; max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fy-ink); font: 13px/1.7 monospace; padding: 12px; background: var(--fy-soft); border-radius: 5px; }
 
-      @container(max-width:1130px) {
-        .fy-shell { width: calc(100% - 48px); grid-template-columns: 260px minmax(0, 1fr); }
+      @container(max-width:1380px) {
+        .fy-shell { width: calc(100% - 48px); grid-template-columns: 300px minmax(0, 1fr); }
         .fy-reading-body { display: block; }
-        .fy-margin { border-left: 0; border-top: 1px solid var(--fy-line); padding: 24px 30px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 26px; }
+        .fy-margin { border-left: 0; border-top: 1px solid var(--fy-line); padding: 28px 32px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 28px 32px; }
         .fy-margin section+section { margin-top: 0; }
-        .fy-page { padding: 32px; }
         .fy-top { padding: 23px 24px 0; }
         .fy-nav { padding: 0 24px; }
-        .fy-page h2 { font-size: 24px; }
         .fy-alerts { width: calc(100% - 48px); }
         .fy-bottom { padding-left: 24px; padding-right: 24px; }
       }
-      @container(max-width:680px) {
-        .fy-top { padding: 20px 18px 0; align-items: start; flex-wrap: wrap; gap: 12px; }
+      @container(max-width:880px) {
+        .fy-top { padding: 16px 18px 0; align-items: start; flex-wrap: wrap; gap: 12px; }
         .fy-fish { width: 37px; height: 37px; border-radius: 13px 13px 13px 4px; }
         .fy-brand { gap: 9px; flex: 1 1 160px; }
         .fy-brand h1 { font-size: 18px; }
         .fy-meta { font-size: 13px; }
         .fy-tools { font-size: 13px; gap: 6px 12px; justify-content: flex-end; max-width: 125px; }
-        .fy-nav { padding: 0 18px; gap: 0 18px; margin-top: 18px; }
-        .fy-nav button { font-size: 15px; padding-bottom: 12px; }
+        .fy-nav { padding: 0 18px; gap: 0 12px; margin-top: 12px; }
+        .fy-nav button { font-size: 15px; gap: 6px; padding: 8px 4px 10px; }
         .fy-shell { width: calc(100% - 24px); display: block; margin-bottom: 14px; border-radius: 0 10px 10px 10px; }
         .fy-catalog { border: 0; height: 100%; }
         .fy-reading { display: none; height: 100%; }
         .fy-detail .fy-catalog { display: none; }
         .fy-detail .fy-reading { display: flex; }
         .fy-filter { padding: 18px; }
-        .fy-dates { gap: 10px; }
-        .fy-dates input { padding: 6px 4px; font-size: 13px; }
+        .fy-dates { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
         .fy-list { padding: 5px 8px 20px; }
         .fy-entry { padding: 17px 12px; }
         .fy-entry-title { font-size: 15px; }
@@ -210,7 +215,7 @@ window.__ModuleLoader__.load({
         .fy-reading-head { padding: 16px 20px; }
         .fy-back-list { display: inline; }
         .fy-page { padding: 26px 23px 33px; }
-        .fy-page h2 { font-size: 24px; margin-top: 15px; }
+        .fy-page h2 { margin-top: 15px; }
         .fy-body-copy { font-size: 17px; line-height: 1.85; }
         .fy-margin { padding: 24px 23px; display: block; }
         .fy-margin section+section { margin-top: 26px; }
@@ -220,6 +225,11 @@ window.__ModuleLoader__.load({
         .fy-diagnostics { margin-top: 8px; width: 100%; }
         .fy-alerts { width: calc(100% - 24px); }
         .fy-hand-paper { font-size: 17px; }
+      }
+      @container(max-width:440px) {
+        .fy-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 10px; }
+        .fy-nav button { justify-content: center; }
+        .fy-dates { grid-template-columns: minmax(0, 1fr); }
       }
       @media(prefers-reduced-motion:no-preference) {
         .fy-page { animation: none; }
@@ -244,7 +254,8 @@ window.__ModuleLoader__.load({
     const versionLabel = (version, index, origin) => index === 0 ? '原稿'
       : version.kind === '撤回' ? `${kindLabel(version.kind, origin)}理由` : `修订 ${index}`;
     const emptyView = (tab) => ({ tab, id: null, query: '', from: '', to: '', type: 'all', version: null,
-      detail: false, returnReview: null, focus: null });
+      detail: false, returnReview: null, focus: null, filtersOpen: false });
+    const graphemes = new Intl.Segmenter('zh-CN', { granularity: 'grapheme' });
 
     function entryTab(entry) {
       switch (entry.kind) {
@@ -254,11 +265,21 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function excerpt(text, limit = 28) {
-      const first = text.trim().split(/[。！？\n]/, 1)[0] || text.trim();
-      const chars = Array.from(first);
-      return chars.length > limit ? `${chars.slice(0, limit).join('')}…` : first || '空白记录';
+    function entryExcerpt(text, limit = 28) {
+      const trimmed = text.trim();
+      const first = trimmed.split(/[。！？\n]/, 1)[0] || trimmed;
+      let heading = '';
+      let count = 0;
+      let shortened = false;
+      for (const { segment } of graphemes.segment(first)) {
+        if (count === limit) { shortened = true; break; }
+        heading += segment;
+        count++;
+      }
+      return { title: shortened ? `${heading}…` : first || '空白记录',
+        preview: trimmed.slice(heading.length).replace(/^[。！？\s]+/u, '') };
     }
+    const excerpt = (text, limit = 28) => entryExcerpt(text, limit).title;
 
     function dateLabel(date, full = false) {
       if (!date) return '未注明日期';
@@ -588,29 +609,41 @@ window.__ModuleLoader__.load({
               placeholder: view.tab === 'review' ? '搜回望、来源正文' : view.tab === 'hand' ? '搜手写笺正文' : '搜正文、关键词',
               ref: (element) => focusElement(element, 'search'),
               onChange: (event) => changeView({ query: event.target.value, id: null, version: null, returnReview: null }) })),
+          view.tab !== 'hand' && h('details', { className: 'fy-refine', 'data-action': 'refine', open: view.filtersOpen,
+            onToggle: (event) => {
+              const filtersOpen = event.currentTarget.open;
+              setView((previous) => previous.filtersOpen === filtersOpen ? previous : { ...previous, filtersOpen });
+            } },
+          h('summary', { 'data-action': 'refine-summary' }, view.tab === 'review' ? '日期与状态' : '日期筛选',
+            (view.from || view.to || view.type !== 'all') && h('span', { className: 'fy-refine-active' },
+              view.from && view.to && view.from > view.to ? '日期有误' : '已筛选')),
           h('div', { className: 'fy-dates' }, ['from', 'to'].map((key) => h('label', { key }, key === 'from' ? '从' : '到',
-            h('input', { type: 'date', value: view[key], disabled: view.tab === 'hand', 'data-filter': key,
+            h('input', { type: 'date', value: view[key], 'data-filter': key,
               'aria-label': key === 'from' ? '开始日期' : '结束日期', onChange: (event) => changeView({ [key]: event.target.value, id: null, version: null, returnReview: null }) })))),
-          view.tab === 'hand' && h('p', { className: 'fy-hint' }, '原短笺没有日期，按文件倒序排列。'),
           view.tab === 'review' && h('p', { className: 'fy-hint' }, '日期筛选对应来源日记。'),
           view.from && view.to && view.from > view.to && h('p', { className: 'fy-hint', role: 'status' }, '开始日期应不晚于结束日期。'),
           filters.length > 0 && h('div', { className: 'fy-chips', 'aria-label': '筛选类型' }, filters.map(([value, label]) =>
             h('button', { type: 'button', key: value, className: 'fy-chip', 'data-type': value, 'aria-pressed': view.type === value,
               onClick: () => changeView({ type: value, id: null, version: null, returnReview: null }) }, label)))),
+          view.tab === 'hand' && h('p', { className: 'fy-hint' }, '原短笺没有日期，按文件倒序排列。')),
         h('div', { className: 'fy-list-meta' }, h('span', { role: 'status', 'aria-live': 'polite' }, countLabel),
           h('button', { type: 'button', className: 'fy-text-button', 'data-action': 'reset-filters', onClick: () => changeView({ ...emptyView(view.tab), focus: 'search' }) }, '重置筛选')),
         h('div', { className: 'fy-list', 'data-scroll': 'list', ref: attachList,
           onScroll: (event) => { if (event.currentTarget.clientHeight > 0) scroll.current.listTop = event.currentTarget.scrollTop; } },
           auxiliaryError ? h('div', { className: 'fy-empty' }, '暂时读不到这部分，稍后刷新。')
-          : found.length ? found.map((row) => h('button', { key: row.id, type: 'button', className: 'fy-entry', 'data-entry': row.id,
+          : found.length ? found.map((row) => {
+            const { title, preview } = entryExcerpt(currentVersion(row).text);
+            return h('button', { key: row.id, type: 'button', className: 'fy-entry', 'data-entry': row.id,
             'aria-current': item?.id === row.id ? 'true' : undefined,
             ref: (element) => { if (item?.id === row.id) focusElement(element, 'list'); },
             onClick: () => changeView({ id: row.id, version: null, detail: true, returnReview: null, focus: 'title' }) },
-          h('span', { className: 'fy-entry-top' }, h('span', null, view.tab === 'review' ? `${groupLabel(row)} · 来源 ${sourceDates(row).map((date) => dateLabel(date)).join('、') || '未注明日期'}` : dateLabel(row.date)),
+          h('span', { className: 'fy-entry-top' }, h('span', null, view.tab === 'review' ? groupLabel(row) : dateLabel(row.date)),
             view.tab === 'review' ? h(Badge, { status: row.status, origin: row.origin })
               : ['note', 'essay'].includes(row.kind) && h(Badge, { text: row.kind === 'essay' ? '水底' : '随手记' })),
-          h('span', { className: 'fy-entry-title' }, excerpt(currentVersion(row).text)),
-          h('span', { className: 'fy-entry-copy' }, currentVersion(row).text)))
+          view.tab === 'review' && h('span', { className: 'fy-entry-sources' }, `来源 ${sourceDates(row).map((date) => dateLabel(date)).join('、') || '未注明日期'}`),
+          h('span', { className: 'fy-entry-title' }, title),
+          preview && h('span', { className: 'fy-entry-copy' }, preview));
+          })
             : h('div', { className: 'fy-empty' }, rows.length ? '没有找到这段记录。' : view.tab === 'diary' ? '还没有日记。多聊几句，我就会有东西可记。' : view.tab === 'review' ? '还没有回望草稿。' : view.tab === 'essay' ? '水底还没有随笔。' : `还没有${tabLabel}。`))),
         renderReading()),
       h('footer', { className: 'fy-bottom' }, h('p', null, '导出为 .dshpack，不含手写笺和回望草稿。'),
