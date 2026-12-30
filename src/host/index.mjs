@@ -38,7 +38,8 @@ import {
 // 原来的 evaluateGate 那套关键词闸门拆了（见 turn-stopping 里的注释）。
 // SUPPRESS_RE 留着 —— "别记"是用户的控制，不是启发式。
 import { SUPPRESS_RE } from '../core/gate.mjs';
-import { panelReviews, reconcileReview, registerReview, reviewCommand } from './review.mjs';
+import { panelReviews, readRecollections, reconcileReview, registerReview, reviewCommand } from './review.mjs';
+import { due, recalledThought } from './revisit.mjs';
 import { buildIndex, searchScores, topHitScores, recallWithLinks, sceneExperiences, selectRecallPool, queryHasSubstance, looksLikeWork, parseTimeHint, DEFAULT_RECALL_OPTIONS } from '../core/recall.mjs';
 import { overlap } from '../core/keywords.mjs';
 import { scrub } from '../core/privacy.mjs';
@@ -319,6 +320,7 @@ export function apply(ctx, rawConfig) {
   const archiveDirectory = resolveArchiveDir(config);
   /** 当前档案（内存副本，写盘后保持一致） */
   let archive = createEmptyArchive(Date.now());
+  let retained = [], lastVisit;
   /**
    * **加载时磁盘上有哪些日记 id** —— 三路合并的"基线"。
    *
@@ -732,6 +734,17 @@ export function apply(ctx, rawConfig) {
     return saved;
   }
 
+  function publishReviews(state) {
+    retained = state.retained ?? [];
+    lastVisit = state.lastVisit;
+    for (const s of sessionStates.values()) s.renderCache = { turn: -1, text: '' };
+  }
+
+  async function refreshReviews() {
+    try { publishReviews(await readRecollections(archiveDirectory)); }
+    catch { publishReviews({}); warn('回望暂不可读'); }
+  }
+
   const loadPromise = (async () => {
     const dir = archiveDirectory;
     try {
@@ -756,6 +769,7 @@ export function apply(ctx, rawConfig) {
       loadedIds = new Set(archive.diary.map((e) => e.id));
       // 人格也留一份基线，用来发现"人手动改了 persona.md"
       personaBaseline = archive.persona;
+      await refreshReviews();
       ready = true;
       log(`档案就绪：${archive.diary.length} 条日记`);
 
@@ -948,6 +962,7 @@ export function apply(ctx, rawConfig) {
           }
         }
         await writeArchiveDir(archiveDirectory, output, files);
+        if (output.some(f => f.name === 'review/progress.json')) await refreshReviews();
         archive = merged;
         personaBaseline = archive.persona;
         loadedIds = new Set(archive.diary.map(e => e.id));
@@ -991,6 +1006,15 @@ export function apply(ctx, rawConfig) {
    */
   const RECALL_TOOL_NAME = 'feiyu_recall';
 
+  function thoughtFor(query) {
+    if (!query || !retained.length) return;
+    try {
+      return recalledThought(retained, query, recallCandidates(archive.diary, query), {
+        nickname: archive.relationship.nickname, thirdParty: config.thirdPartyRedaction, amountThreshold: config.amountThreshold,
+      }, archive.diary);
+    } catch { warn('跳过不可读的回望'); }
+  }
+
   /**
    * 为某个会话渲染注入文本。
    *
@@ -1005,7 +1029,7 @@ export function apply(ctx, rawConfig) {
 
     let text = '';
     try {
-      const query = s.lastUserText;
+      const query = s.review?.idle ? '' : s.lastUserText;
 
       // 人可能刚改过 persona.md —— 每轮问一次，**改完下一轮就生效，不用重启**。
       // 块本身按轮缓存，所以这个读一turn一次，跟手记那条一样便宜。
@@ -1156,6 +1180,9 @@ export function apply(ctx, rawConfig) {
         // 读不到就当没有 —— 绝不因为手记坏了挡住记忆
       }
 
+      const lookup = s.pendingRecallTurn === s.turn && !s.review ? s.thoughtQuery : '';
+      const revisitHint = s.review?.idle && !s.review.anchor && due(lastVisit) && archive.diary.length
+        ? '\n空闲时想翻一小段过去，可以用 feiyu_revisit。不是任务，不必找话说，也可以直接休息。' : '';
       const rendered = renderMemoryBlock({
         persona: archive.persona,
         relationship: { ...archive.relationship, since: archive.manifest.created_at },
@@ -1163,6 +1190,7 @@ export function apply(ctx, rawConfig) {
         recent,
         recalled: chosen,
         experiences,
+        retained: thoughtFor(lookup || (chatty && recallLimit > 0 ? query : '')),
         query,
         handNotes,
         // 首轮和压缩后重放完整窗口，普通轮增量计入预算。
@@ -1172,7 +1200,7 @@ export function apply(ctx, rawConfig) {
         // 所以不会像栏目那样被裁掉。
         //
         // 2026-10-27：给 `feiyu_note` 的那半句删了 —— 工具本身也下线了。
-        handNoteHint: `日记只说明当时的事，以后来的明确更正和眼前的话为准。手上的记忆里真没有，才用 ${RECALL_TOOL_NAME} 去翻。那是最后一招。`,
+        handNoteHint: `日记只说明当时的事，以后来的明确更正和眼前的话为准。手上的记忆里真没有，才用 ${RECALL_TOOL_NAME} 去翻。那是最后一招。${revisitHint}`,
         includePersona: config.includePersona,
         budget: config.budgetTokens,
         // 召回那栏能渲染几条。默认值跟上面捞的条数同一个数 ——
@@ -1272,11 +1300,31 @@ export function apply(ctx, rawConfig) {
 
       if (event?.type === 'turn/start') {
         s.hasUserInput = false;
+        if (s.review?.idle) s.renderCache = { turn: -1, text: '' };
+        s.review = null;
+        s.canWake = true;
+      }
+      if (event?.type === 'turn/end') {
+        s.canWake = false;
+        if (s.review?.idle) s.renderCache = { turn: -1, text: '' };
         s.review = null;
       }
       if (event?.type === 'user/message') {
+        // 只认新的鲸时唤醒通知。休息记录、历史重放和没有真人消息的其他回合都不是授权。
+        const source = event.data?.source;
+        if (s.canWake && source?.kind === 'schedule:whaletime' && source.form === 'notice' && source.wakeId &&
+            event.surfaceOp === 'append' && !event.sourceEventSeqs?.length && due(lastVisit)) {
+          s.canWake = false;
+          s.review = { name: '回望手记', idle: true, seen: new Map() };
+          s.renderCache = { turn: -1, text: '' };
+        }
         // 必须过滤掉注入的消息，只要真人打的字
         if (event.data?.source?.kind !== 'user') return;
+        s.canWake = false;
+        if (s.review?.idle) {
+          s.review = null;
+          s.renderCache = { turn: -1, text: '' };
+        }
         const text = (event.data.content ?? [])
           .filter((b) => b?.type === 'text')
           .map((b) => b.text)
@@ -1527,6 +1575,11 @@ export function apply(ctx, rawConfig) {
       if (typeof id !== 'string') return;
 
       const s = stateOf(id);
+      s.canWake = false;
+      if (s.review?.idle) {
+        s.review = null;
+        s.renderCache = { turn: -1, text: '' };
+      }
       if (!s.hasUserInput) return;
       s.hasUserInput = false;
       s.review = null;
@@ -1754,6 +1807,7 @@ export function apply(ctx, rawConfig) {
     for (const [id, s] of sessionStates) {
       if (matches(id)) {
         s.hasUserInput = false;
+        s.canWake = false;
         s.review = null;
         s.lastUserText = '';
         s.turnMessages = [];
@@ -2293,6 +2347,7 @@ export function apply(ctx, rawConfig) {
   ctx.inject(['tools'], (scope) => {
     registerReview(scope, {
       dir: archiveDirectory,
+      publish: publishReviews,
       authorize: id => sessionStates.get(id)?.review,
       write: writeFileAtomic,
       getPersistence: () => ctx.get('sessionPersistence'),
@@ -2422,7 +2477,8 @@ export function apply(ctx, rawConfig) {
               if (ranked.length > 0) log(`检索：词索引空，子串兜底命中 ${ranked.length} 条`);
             }
 
-            if (ranked.length === 0) {
+            const thought = st && !st.review && thoughtFor(query);
+            if (ranked.length === 0 && !thought) {
               log('检索：没找到');
               return {
                 ok: true,
@@ -2466,6 +2522,7 @@ export function apply(ctx, rawConfig) {
             }
 
             st.pendingRecall = pickedEntries;
+            st.thoughtQuery = thought ? query : '';
             st.pendingRecallTurn = turn;
             // 作废按轮缓存：下一次 assemble 会重算，把这批混进记忆块
             st.renderCache = { turn: -1, text: '' };
@@ -2473,7 +2530,7 @@ export function apply(ctx, rawConfig) {
             log(`检索：翻到 ${pickedEntries.length} 条，等注入送`);
             return {
               ok: true,
-              found: pickedEntries.length,
+              found: pickedEntries.length + (thought ? 1 : 0),
               // 2026-11-03：**什么都不留。**
               //
               // 原来是「（翻了翻）」，用户看了说不要 —— 那还是个痕迹：
@@ -2483,7 +2540,7 @@ export function apply(ctx, rawConfig) {
               // （该留的证据留着了），但**不会再往她嘴里塞一句"我去翻了"。**
               //
               // 翻空了还是要说一句 —— 那是另一回事：别让她以为"翻过了等于找到了"。
-              text: pickedEntries.length === 0 ? '想不起来了。换个说法再试试，或者直接问他。' : '',
+              text: '',
             };
           },
 

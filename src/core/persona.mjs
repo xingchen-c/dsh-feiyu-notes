@@ -47,6 +47,7 @@ const CLOSE_TAG = '</自我记忆>';
  * @property {object[]} [recent]           宿主选出的近期日记或增量
  * @property {Array<{entry: object, score: number, why: string}>} [recalled]
  * @property {object[]} [experiences] 本轮同场景的两次表达，最新在前
+ * @property {{text: string, dates: string[]}} [retained] 复核过来源的一条回望
  * @property {string} [query]
  * @property {boolean} [includePersona]    默认 true
  * @property {number} [budget]
@@ -157,7 +158,7 @@ export function renderMemoryBlock(input = {}) {
 
   // ⚠️ 这个提前返回一定要把 `pinnedRecent` 算进来 —— 否则"只有免预算那段、别的都空"
   // 的情况下整块会静默变成空字符串（pinRecent 的测试就是被这个抓到的）。
-  if (parts.length === 0 && tail === '' && pinnedRecent === '') {
+  if (parts.length === 0 && tail === '' && pinnedRecent === '' && !input.retained) {
     return { text: '', tokens: 0, dropped: [], trimmed: [], shownIds };
   }
 
@@ -259,7 +260,7 @@ export function renderMemoryBlock(input = {}) {
     // 内容全被裁掉、但还有那句"想留话"的指针时，也要输出 ——
     // 那句话本身就是这条通道的发现渠道，不能被预算顺手带走。
     // 同理：`pinRecent` 那种"补上下文"的整段是免预算的，它一个人也该撑起这个块。
-    if (kept.length === 0 && tail === '' && pinnedRecent === '') return '';
+    if (kept.length === 0 && tail === '' && pinnedRecent === '' && !reflection) return '';
 
     // ⚠️ 这里踩过一次：原来写的是
     //     const middle = body === '' ? '' : `${body}${tail}`;
@@ -317,14 +318,22 @@ export function renderMemoryBlock(input = {}) {
   // 先装下两次经历，再用余量放完整的一句。不能让判断挤掉依据，或只剩半句话。
   const [latest, prior] = input.experiences ?? [];
   const thought = latest?.reflection;
+  let reflection = '';
   if (thought && prior && thought.source.id === prior.id && shownIds.has(latest.id) && shownIds.has(prior.id)
     && !/这次|这回|改口|改主意|其实|不是|别再|不用|不要|直接|先别|请你|我想要/.test(input.query)) {
     const safe = scrub(thought.text, { thirdParty: true });
     if (!safe.blocked) {
-      const withThought = build(result.kept, `【我那时的猜想，未必适合这次】${safe.text}`);
-      if (estimateTokens(withThought) <= allowance) text = withThought;
+      const line = `【我那时的猜想，未必适合这次】${safe.text}`;
+      if (estimateTokens(build(result.kept, line)) <= allowance) reflection = line;
     }
   }
+  if (input.retained) {
+    const { dates, text: understanding } = input.retained;
+    const line = `【回望后我当时的理解，不是定论；依据：${dates.join('、')}】${understanding}`;
+    const both = [reflection, line].filter(Boolean).join('\n');
+    if (estimateTokens(build(result.kept, both)) <= allowance) reflection = both;
+  }
+  if (reflection) text = build(result.kept, reflection);
   return { text, tokens: estimateTokens(text), dropped: result.dropped, trimmed: result.trimmed, shownIds };
 }
 

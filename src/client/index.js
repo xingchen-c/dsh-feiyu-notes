@@ -236,9 +236,13 @@ window.__ModuleLoader__.load({
     }
 
     const latest = (review) => review.versions[review.versions.length - 1];
-    const groupLabel = (group) => group === 0 ? '全局回顾' : `第 ${group} 组`;
-    const statusLabel = (status) => ({ active: '草稿', needsReview: '待复核', withdrawn: '已撤回' })[status];
-    const versionLabel = (version, index) => index === 0 ? '原稿' : version.kind === '撤回' ? '撤回理由' : `修订 ${index}`;
+    const groupLabel = (review) => review.origin === 'revisit' ? '自主回望' : review.group === 0 ? '全局回顾' : `第 ${review.group} 组`;
+    const isDraft = (review) => review.origin !== 'revisit' && review.status !== 'retained';
+    const statusLabel = (status, origin) => status === 'withdrawn' && origin === 'revisit' ? '已放下'
+      : ({ active: '草稿', retained: '已留下', needsReview: '待复核', withdrawn: '已撤回' })[status];
+    const kindLabel = (kind, origin) => kind === '撤回' && origin === 'revisit' ? '放下' : kind;
+    const versionLabel = (version, index, origin) => index === 0 ? '原稿'
+      : version.kind === '撤回' ? `${kindLabel(version.kind, origin)}理由` : `修订 ${index}`;
     const emptyView = (tab) => ({ tab, id: null, query: '', from: '', to: '', type: 'all', version: null,
       detail: false, returnReview: null, focus: null });
 
@@ -254,8 +258,8 @@ window.__ModuleLoader__.load({
       return full ? `${year} 年 ${Number(month)} 月 ${Number(day)} 日` : `${month} / ${day}`;
     }
 
-    function Badge({ status, text }) {
-      return h('span', { className: `fy-badge${status === 'withdrawn' || text ? ' fy-badge-muted' : ''}` }, text || statusLabel(status));
+    function Badge({ status, origin, text }) {
+      return h('span', { className: `fy-badge${status === 'withdrawn' || text ? ' fy-badge-muted' : ''}` }, text || statusLabel(status, origin));
     }
 
     function Body({ text }) {
@@ -335,6 +339,8 @@ window.__ModuleLoader__.load({
       const diary = d.diary || [];
       const handNotes = d.handNotes || [];
       const reviews = (d.reviews || []).filter((review) => review.versions.length > 0);
+      const retainedCount = reviews.filter((review) => review.status === 'retained').length;
+      const draftCount = reviews.filter(isDraft).length;
       const byId = new Map(diary.map((entry) => [entry.id, entry]));
       const rows = view.tab === 'diary' ? diary : view.tab === 'hand' ? handNotes : reviews;
       const currentVersion = (item) => view.tab === 'review' ? latest(item) : item;
@@ -358,7 +364,16 @@ window.__ModuleLoader__.load({
       const version = item && (view.tab === 'review' ? item.versions[versionIndex] : item);
       const auxiliaryError = view.tab === 'hand' ? d.handNotesError : view.tab === 'review' ? d.reviewsError : false;
       const filters = view.tab === 'diary' ? [['all', '全部'], ['diary', '日记'], ['note', '随手记']]
-        : view.tab === 'review' ? [['all', '全部'], ['active', '草稿'], ['needsReview', '待复核'], ['withdrawn', '已撤回']] : [];
+        : view.tab === 'review' ? [['all', '全部'], ['active', '草稿'], ['retained', '已留下'], ['needsReview', '待复核'], ['withdrawn', '撤回 / 放下']] : [];
+      let countLabel = `${found.length} 条${view.tab === 'review' ? '回望' : view.tab === 'hand' ? '手记' : '记录'}`;
+      if (view.tab === 'review' && view.type === 'retained') countLabel = `${found.length} 条已留下`;
+      else if (view.tab === 'review' && view.type === 'all' && reviews.some((review) => review.origin === 'revisit')) {
+        countLabel = `${found.length} 条回望 · ${found.filter(isDraft).length} 条草稿`;
+      }
+      else if (view.tab === 'review' && view.type === 'all' && retainedCount > 0) {
+        const retainedFound = found.filter((review) => review.status === 'retained').length;
+        countLabel = `${found.length - retainedFound} 条草稿 · ${retainedFound} 条已留下`;
+      }
       const listKey = JSON.stringify([view.tab, view.query, view.from, view.to, view.type]);
       const readingKey = JSON.stringify([listKey, item?.id, versionIndex]);
 
@@ -418,7 +433,8 @@ window.__ModuleLoader__.load({
       }
 
       function renderReading() {
-        const context = view.tab === 'hand' ? '手记 / 手写短笺' : view.tab === 'review' ? '回望 / 整理草稿'
+        const context = view.tab === 'hand' ? '手记 / 手写短笺' : view.tab === 'review'
+          ? (item?.origin === 'revisit' ? '回望 / 自主回望' : item?.status === 'retained' ? '回望 / 已留下' : '回望 / 整理草稿')
           : item?.kind === 'note' ? '日记 / 随手记' : '日记 / 当时记下的事';
         const header = h('div', { className: 'fy-reading-head' },
           h('button', { type: 'button', className: 'fy-text-button fy-back-list', 'data-action': 'back-list',
@@ -469,7 +485,7 @@ window.__ModuleLoader__.load({
           margin = [h('section', { key: 'reviews' }, h('h3', null, '后来再读', h('span', { className: 'fy-count' }, related.length)),
             d.reviewsError ? h('p', { className: 'fy-hint' }, '回望暂时读不到，可以稍后刷新。')
               : related.length ? related.map((review) => h('div', { className: 'fy-side-item', key: review.id },
-                h('div', { className: 'fy-side-meta' }, groupLabel(review.group), '　', latest(review).kind, '　', h(Badge, { status: review.status })),
+                h('div', { className: 'fy-side-meta' }, groupLabel(review), '　', kindLabel(latest(review).kind, review.origin), '　', h(Badge, { status: review.status, origin: review.origin })),
                 h('button', { type: 'button', className: 'fy-side-link', 'data-review': review.id, onClick: () => openReview(review.id) },
                   review.status === 'needsReview' ? '这条回望需要重新核对来源。' : excerpt(latest(review).text, 90),
                   h('span', { className: 'fy-side-label' }, review.versions.length > 1 ? '读回望，含修订历史' : '读回望'))))
@@ -481,27 +497,30 @@ window.__ModuleLoader__.load({
                 : h('p', { className: 'fy-hint' }, '关联日记已不可用'))))];
         } else {
           const old = versionIndex < item.versions.length - 1;
-          const notice = item.status === 'needsReview' ? '来源有变化。这份旧稿待复核，暂不作为当前判断。'
-            : item.status === 'withdrawn' ? '这条回望已撤回。原稿和撤回理由仍可翻阅。'
+          const notice = item.status === 'retained' ? `${old ? '正在阅读旧版本。' : ''}这是我当时的理解，相关时会想起；以后也可以修正或放下，不是定论。`
+            : item.status === 'needsReview' ? (item.origin === 'revisit' ? '来源有变化。这份理解待复核，暂不作为当前判断。' : '来源有变化。这份旧稿待复核，暂不作为当前判断。')
+            : item.status === 'withdrawn' ? (item.origin === 'revisit' ? '这份理解已放下。原来的想法和放下理由仍可翻阅，不再作为当前判断。' : '这条回望已撤回。原稿和撤回理由仍可翻阅。')
               : old ? '正在阅读旧版本。最新修订保留在版本记录里。' : '';
-          page = [h('div', { className: 'fy-dateline', key: 'date' }, groupLabel(item.group), h('span', null, version.stage), h(Badge, { status: item.status })),
+          page = [h('div', { className: 'fy-dateline', key: 'date' }, groupLabel(item), h('span', null, version.stage), h(Badge, { status: item.status, origin: item.origin })),
             title, notice && h('p', { className: 'fy-notice', key: 'notice' }, notice),
             item.versions.length > 1 && h('div', { className: 'fy-versions', 'aria-label': '阅读版本', key: 'versions' },
               item.versions.map((v, index) => h('button', { key: index, type: 'button', 'data-version': index,
                 'aria-pressed': index === versionIndex, ref: (element) => { if (index === versionIndex) focusElement(element, 'version'); },
-                onClick: () => openVersion(index) }, versionLabel(v, index), index === item.versions.length - 1 ? ' · 最新' : ''))),
+                onClick: () => openVersion(index) }, versionLabel(v, index, item.origin), index === item.versions.length - 1 ? ' · 最新' : ''))),
             h(Body, { key: 'body', text: version.text }),
             h('div', { className: 'fy-sources', key: 'sources' }, h('h3', null, '这一版引用的日记 ', h('span', { className: 'fy-count' }, version.ids.length)), sourceRows(version.ids)),
-            h('p', { className: 'fy-foot-note', key: 'foot' }, '回望是草稿，保留当时的想法，不改日记。')];
+            h('p', { className: 'fy-foot-note', key: 'foot' }, item.status === 'retained'
+              ? '这份理解留给以后，不改写日记原文。' : item.origin === 'revisit'
+                ? '保留当时的理解与修订，不改写日记原文。' : '回望是草稿，保留当时的想法，不改日记。')];
           margin = [h('section', { key: 'history' }, h('h3', null, '修订历史'), item.versions.map((v, index) =>
             h('div', { key: index, className: `fy-history${index === versionIndex ? ' fy-history-current' : ''}` },
               h('button', { type: 'button', 'data-history-version': index, 'aria-pressed': index === versionIndex, onClick: () => openVersion(index) },
-                versionLabel(v, index), index === versionIndex ? '　正在读' : ''),
-              h('small', null, v.stage, '　', v.kind),
+                versionLabel(v, index, item.origin), index === versionIndex ? '　正在读' : ''),
+              h('small', null, v.stage, '　', kindLabel(v.kind, item.origin)),
               h('p', null, '引用 ', v.ids.map((id) => dateLabel(byId.get(id)?.date)).join('、')))),
           h('p', { className: 'fy-hint' }, '按版本顺序排列。')),
-          h('section', { key: 'group' }, h('h3', null, '整理位置'), h('p', null, groupLabel(item.group)),
-            item.group !== 0 && h('p', { className: 'fy-hint' }, '重温、串联、沉淀'))];
+          h('section', { key: 'group' }, h('h3', null, item.origin === 'revisit' ? '回望来源' : '整理位置'), h('p', null, groupLabel(item)),
+            item.origin !== 'revisit' && item.group !== 0 && h('p', { className: 'fy-hint' }, '重温、串联、沉淀'))];
         }
         return h('section', { className: 'fy-reading', 'aria-label': '阅读正文', 'aria-busy': busy === item.id }, header,
           h('div', { className: 'fy-reading-body', 'data-scroll': 'reading', ref: attachReading }, h('article', { className: 'fy-page', key: `${view.tab}:${item.id}` }, page),
@@ -523,6 +542,7 @@ window.__ModuleLoader__.load({
       h('a', { href: `${API}/export`, download: '', 'data-action': 'export' }, '导出档案'))),
       h('nav', { className: 'fy-nav', 'aria-label': '内容分类' }, [['diary', '日记', diary.length], ['hand', '手记', handNotes.length], ['review', '回望', reviews.length]].map(([tab, label, count]) =>
         h('button', { type: 'button', key: tab, 'data-tab': tab, 'aria-current': view.tab === tab ? 'page' : undefined,
+          title: tab === 'review' ? `${reviews.length} 条回望：${draftCount} 条草稿，${retainedCount} 条已留下` : undefined,
           onClick: () => changeView(emptyView(tab)) }, label, h('span', { className: 'fy-count' }, count)))),
       h('div', { className: 'fy-alerts' },
         phase === 'loading' && h('p', { className: 'fy-notice', role: 'status' }, '翻档案…'),
@@ -549,7 +569,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'fy-chips', 'aria-label': '筛选类型' }, filters.map(([value, label]) =>
             h('button', { type: 'button', key: value, className: 'fy-chip', 'data-type': value, 'aria-pressed': view.type === value,
               onClick: () => changeView({ type: value, id: null, version: null, returnReview: null }) }, label)))),
-        h('div', { className: 'fy-list-meta' }, h('span', { role: 'status', 'aria-live': 'polite' }, `${found.length} 条${view.tab === 'review' ? '回望' : view.tab === 'hand' ? '手记' : '记录'}`),
+        h('div', { className: 'fy-list-meta' }, h('span', { role: 'status', 'aria-live': 'polite' }, countLabel),
           h('button', { type: 'button', className: 'fy-text-button', 'data-action': 'reset-filters', onClick: () => changeView({ ...emptyView(view.tab), focus: 'search' }) }, '重置筛选')),
         h('div', { className: 'fy-list', 'data-scroll': 'list', ref: attachList,
           onScroll: (event) => { if (event.currentTarget.clientHeight > 0) scroll.current.listTop = event.currentTarget.scrollTop; } },
@@ -558,8 +578,8 @@ window.__ModuleLoader__.load({
             'aria-current': item?.id === row.id ? 'true' : undefined,
             ref: (element) => { if (item?.id === row.id) focusElement(element, 'list'); },
             onClick: () => changeView({ id: row.id, version: null, detail: true, returnReview: null, focus: 'title' }) },
-          h('span', { className: 'fy-entry-top' }, h('span', null, view.tab === 'review' ? `来源 ${sourceDates(row).map((date) => dateLabel(date)).join('、') || '未注明日期'}` : dateLabel(row.date)),
-            view.tab === 'review' ? h(Badge, { status: row.status }) : row.kind === 'note' && h(Badge, { text: '随手记' })),
+          h('span', { className: 'fy-entry-top' }, h('span', null, view.tab === 'review' ? `${groupLabel(row)} · 来源 ${sourceDates(row).map((date) => dateLabel(date)).join('、') || '未注明日期'}` : dateLabel(row.date)),
+            view.tab === 'review' ? h(Badge, { status: row.status, origin: row.origin }) : row.kind === 'note' && h(Badge, { text: '随手记' })),
           h('span', { className: 'fy-entry-title' }, excerpt(currentVersion(row).text)),
           h('span', { className: 'fy-entry-copy' }, currentVersion(row).text)))
             : h('div', { className: 'fy-empty' }, rows.length ? '没有找到这段记录。' : view.tab === 'hand' ? '还没有手记。' : view.tab === 'review' ? '还没有回望草稿。' : '还没有日记。多聊几句，我就会有东西可记。'))),

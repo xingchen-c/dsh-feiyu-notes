@@ -851,3 +851,183 @@ test('client reading: 原话仅在契约有 quote 时提供默认折叠的原文
   assert.equal(ui.select('data-action', 'quote'), undefined);
   assert.doesNotMatch(ui.reading(), /当时的原话片段/);
 });
+
+function retainedPayload() {
+  const payload = readingPayload();
+  payload.reviews.push({ id: 'r4', group: 0, status: 'retained', versions: [
+    { kind: '感想', stage: '留给以后', ids: ['d1', 'd2'], text: '我想记得先听完一件事，再下判断。' },
+  ] });
+  return payload;
+}
+
+test('client retained: 已留下独立筛选且不计入草稿数，原稿和其余状态全部保留', async () => {
+  const ui = await mountReader(retainedPayload());
+  ui.click('data-tab', 'review');
+  assert.deepEqual(ui.entries(), ['r1', 'r2', 'r3', 'r4']);
+  assert.equal(textOf(ui.select('data-tab', 'review')), '回望 4', '导航角标表示回望总数');
+  assert.equal(ui.select('data-tab', 'review').props.title, '4 条回望：3 条草稿，1 条已留下');
+  assert.match(textOf(ui.select('className', 'fy-list-meta')), /3 条草稿 · 1 条已留下/);
+  assert.match(textOf(ui.select('data-entry', 'r4')), /已留下/);
+  ui.click('data-type', 'retained');
+  assert.deepEqual(ui.entries(), ['r4']);
+  assert.match(textOf(ui.select('className', 'fy-list-meta')), /1 条已留下/);
+  ui.click('data-type', 'active');
+  assert.deepEqual(ui.entries(), ['r1']);
+  assert.match(ui.reading(), /回望是草稿/);
+  ui.click('data-version', 0);
+  assert.match(ui.reading(), /原来只是等一盏灯/);
+  ui.click('data-type', 'needsReview');
+  assert.deepEqual(ui.entries(), ['r2']);
+  ui.click('data-type', 'withdrawn');
+  assert.deepEqual(ui.entries(), ['r3']);
+});
+
+test('client retained: 阅读说明保留当时性和可改变性，关联来源可往返且无编辑请求', async () => {
+  const ui = await mountReader(retainedPayload());
+  ui.click('data-tab', 'review');
+  ui.click('data-type', 'retained');
+  assert.match(ui.reading(), /回望 \/ 已留下/);
+  assert.match(ui.reading(), /留给以后/);
+  assert.match(ui.reading(), /我当时的理解/);
+  assert.match(ui.reading(), /相关时会想起/);
+  assert.match(ui.reading(), /修正或放下/);
+  assert.match(ui.reading(), /不是定论/);
+  assert.doesNotMatch(ui.reading(), /整理草稿|回望是草稿/);
+  assert.equal(ui.select('data-action', 'forget'), undefined);
+  assert.ok(ui.select('data-source', 'd1'));
+  assert.ok(ui.select('data-source', 'd2'));
+  ui.input('search', '雨后的码头');
+  ui.input('from', '2026-01-05');
+  ui.input('to', '2026-01-05');
+  assert.deepEqual(ui.entries(), ['r4']);
+  ui.click('data-source', 'd1');
+  assert.match(ui.reading(), /雨后的码头很安静/);
+  ui.click('data-action', 'return-review');
+  assert.equal(ui.select('data-type', 'retained').props['aria-pressed'], true);
+  assert.equal(ui.select('data-filter', 'search').props.value, '雨后的码头');
+  assert.equal(ui.select('data-filter', 'to').props.value, '2026-01-05');
+  assert.match(ui.reading(), /我想记得先听完一件事/);
+  assert.equal(ui.requests.length, 1);
+  assert.equal(ui.requests[0].url, '/feiyu-notes/state');
+});
+
+test('client retained: 日记关联角标同步为已留下，原组和修订历史仍可读', async () => {
+  const payload = retainedPayload();
+  payload.reviews[3].group = 1;
+  payload.reviews[3].versions.push({ kind: '感想', stage: '留给以后', ids: ['d1'], text: '我想先听完整，再慢慢确认。' });
+  const ui = await mountReader(payload);
+  const related = ui.select('aria-label', '关联与历史');
+  const keptLink = nodesOf(related).find((node) => node.props['data-review'] === 'r4');
+  assert.ok(keptLink);
+  const keptRow = nodesOf(related).find((node) => node.props.className === 'fy-side-item'
+    && nodesOf(node).some((child) => child.props['data-review'] === 'r4'));
+  assert.match(textOf(keptRow), /已留下/);
+  assert.doesNotMatch(textOf(keptRow), /草稿/);
+  ui.click('data-review', 'r4');
+  assert.match(ui.reading(), /第 1 组/);
+  assert.match(ui.reading(), /我想先听完整/);
+  ui.click('data-version', 0);
+  assert.match(ui.reading(), /正在阅读旧版本/);
+  assert.match(ui.reading(), /我想记得先听完一件事/);
+  assert.match(ui.reading(), /不是定论/);
+  assert.equal(ui.select('data-version', 0).props['aria-pressed'], true);
+});
+
+test('client retained: 无已留下记录时可筛选空集，不生成虚假理解，原草稿统计不变', async () => {
+  const ui = await mountReader();
+  ui.click('data-tab', 'review');
+  assert.equal(ui.select('data-tab', 'review').props.title, '3 条回望：3 条草稿，0 条已留下');
+  assert.match(textOf(ui.select('className', 'fy-list-meta')), /3 条回望/);
+  ui.click('data-type', 'retained');
+  assert.deepEqual(ui.entries(), []);
+  assert.match(ui.text(), /没有找到这段记录/);
+  assert.match(textOf(ui.select('className', 'fy-list-meta')), /0 条已留下/);
+  assert.doesNotMatch(ui.reading(), /这是我当时的理解/);
+  ui.click('data-type', 'all');
+  assert.deepEqual(ui.entries(), ['r1', 'r2', 'r3']);
+});
+
+function revisitPayload() {
+  const payload = retainedPayload();
+  payload.reviews[3].origin = 'revisit';
+  payload.reviews[3].versions.push({ kind: '感想', stage: '留给以后', ids: ['d1'], text: '后来，我把这份理解改成先问清楚。' });
+  payload.reviews.push(
+    { id: 'r5', group: 0, origin: 'revisit', status: 'needsReview', versions: [
+      { kind: '感想', stage: '留给以后', ids: ['d2'], text: '这份理解需要重新看过再说。' },
+    ] },
+    { id: 'r6', group: 0, origin: 'revisit', status: 'withdrawn', versions: [
+      { kind: '感想', stage: '留给以后', ids: ['d2'], text: '我曾以为每盏灯都会等人。' },
+      { kind: '撤回', stage: '留给以后', ids: ['d2'], text: '这次先放下关于灯的猜测。' },
+    ] },
+  );
+  return payload;
+}
+
+test('client revisit: 同为 group 0，列表、详情和历史按 origin 区分自主回望与全局回顾', async () => {
+  const ui = await mountReader(revisitPayload());
+  ui.click('data-tab', 'review');
+  assert.match(textOf(ui.select('data-entry', 'r2')), /全局回顾/);
+  for (const id of ['r4', 'r5', 'r6']) {
+    assert.match(textOf(ui.select('data-entry', id)), /自主回望/);
+    assert.doesNotMatch(textOf(ui.select('data-entry', id)), /全局回顾/);
+  }
+  ui.click('data-entry', 'r4');
+  assert.match(ui.reading(), /回望 \/ 自主回望/);
+  assert.match(ui.reading(), /后来，我把这份理解改成先问清楚/);
+  assert.match(ui.reading(), /回望来源 自主回望/);
+  assert.doesNotMatch(ui.reading(), /全局回顾|整理位置|整理草稿/);
+  ui.click('data-version', 0);
+  assert.match(ui.reading(), /自主回望/);
+  assert.match(ui.reading(), /正在阅读旧版本/);
+  assert.match(ui.reading(), /我想记得先听完一件事/);
+  ui.click('data-entry', 'r2');
+  assert.match(ui.reading(), /全局回顾/);
+  assert.match(ui.reading(), /整理草稿/);
+  assert.doesNotMatch(ui.reading(), /自主回望/);
+});
+
+test('client revisit: 待复核和已放下的理解不混入整理草稿统计或说明', async () => {
+  const ui = await mountReader(revisitPayload());
+  ui.click('data-tab', 'review');
+  assert.equal(ui.select('data-tab', 'review').props.title, '6 条回望：3 条草稿，1 条已留下');
+  assert.match(textOf(ui.select('className', 'fy-list-meta')), /6 条回望 · 3 条草稿/);
+  ui.click('data-type', 'needsReview');
+  assert.deepEqual(ui.entries(), ['r2', 'r5']);
+  ui.click('data-entry', 'r5');
+  assert.match(ui.reading(), /这份理解待复核/);
+  assert.match(ui.reading(), /暂不作为当前判断/);
+  assert.doesNotMatch(ui.reading(), /草稿|旧稿|全局回顾/);
+  ui.click('data-type', 'withdrawn');
+  assert.deepEqual(ui.entries(), ['r3', 'r6']);
+  assert.match(textOf(ui.select('data-entry', 'r6')), /已放下/);
+  ui.click('data-entry', 'r6');
+  assert.match(ui.reading(), /这份理解已放下/);
+  assert.match(ui.reading(), /不再作为当前判断/);
+  assert.match(textOf(ui.select('data-history-version', 1)), /放下理由/);
+  assert.doesNotMatch(ui.reading(), /草稿|全局回顾|已撤回|撤回理由/);
+  ui.click('data-version', 0);
+  assert.match(ui.reading(), /我曾以为每盏灯都会等人/);
+  assert.match(ui.reading(), /自主回望/);
+  ui.click('data-entry', 'r3');
+  assert.match(ui.reading(), /已撤回/);
+  assert.match(textOf(ui.select('data-history-version', 1)), /撤回理由/);
+});
+
+test('client revisit: 日记关联角标和来源往返保持自主回望身份', async () => {
+  const ui = await mountReader(revisitPayload());
+  const related = ui.select('aria-label', '关联与历史');
+  for (const [id, status] of [['r4', '已留下'], ['r5', '待复核'], ['r6', '已放下']]) {
+    const row = nodesOf(related).find((node) => node.props.className === 'fy-side-item'
+      && nodesOf(node).some((child) => child.props['data-review'] === id));
+    assert.match(textOf(row), /自主回望/);
+    assert.match(textOf(row), new RegExp(status));
+    assert.doesNotMatch(textOf(row), /全局回顾|草稿/);
+  }
+  ui.click('data-review', 'r5');
+  ui.click('data-source', 'd2');
+  ui.click('data-action', 'return-review');
+  assert.match(ui.reading(), /自主回望/);
+  assert.match(ui.reading(), /这份理解待复核/);
+  assert.doesNotMatch(ui.reading(), /全局回顾|整理草稿/);
+  assert.equal(ui.requests.length, 1, '仅从已获取的虚构状态中导航');
+});

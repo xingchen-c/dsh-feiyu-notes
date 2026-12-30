@@ -64,20 +64,25 @@ export function prune(state, diary) {
   const matches = ref => validSource(ref, diary.get(ref.id));
   // 4.5 的草稿从已读组取依据；跨组查到但尚未轮读的依据只挂在草稿上。
   const supported = d => d.sources ? d.sources.every(matches) : d.ids.every(id => valid.has(id));
+  function pruneDrafts(list, invalidateOverview = false) {
+    const drafts = list.filter(supported);
+    for (const draft of drafts) {
+      if (!draft.revisions?.length) continue;
+      if (!supported(latest(draft))) {
+        draft.needsReview = true;
+        if (invalidateOverview) delete state.overview;
+      }
+      draft.revisions = draft.revisions.filter(supported);
+    }
+    return drafts;
+  }
   for (const group of state.groups) {
     const count = group.refs.length + group.drafts.length;
     group.refs = group.refs.filter(matches);
     for (const ref of group.refs) valid.add(ref.id);
-    group.drafts = group.drafts.filter(supported);
+    group.drafts = pruneDrafts(group.drafts, true);
     if (count !== group.refs.length + group.drafts.length) delete state.overview;
-    for (const draft of group.drafts) {
-      if (!draft.revisions?.length) continue;
-      if (!supported(latest(draft))) {
-        draft.needsReview = true;
-        delete state.overview;
-      }
-      draft.revisions = draft.revisions.filter(supported);
-    }
   }
   if (state.overview?.final && !state.overview.final.every(supported)) delete state.overview;
+  if (state.retained) state.retained = pruneDrafts(state.retained);
 }

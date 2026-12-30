@@ -15,6 +15,18 @@ import test from 'node:test';
 import { renderMemoryBlock } from '../src/core/persona.mjs';
 import { estimateTokens } from '../src/core/tokenize.mjs';
 
+test('回望：预算足够才放整句和依据，少一个 token 也不截断或挤掉原来的记忆', () => {
+  const retained = { dates: ['2025-06-08', '2025-07-08'], text: '我舍不得的是那段借书时光。' };
+  const base = { includePersona: false, handNotes: ['我一直把书签放在第七页。'] };
+  const full = renderMemoryBlock({ ...base, retained });
+  assert.match(full.text, /2025-06-08、2025-07-08】我舍不得的是那段借书时光。/);
+  const budget = estimateTokens(full.text) - 1;
+  const small = renderMemoryBlock({ ...base, retained, budget });
+  assert.equal(small.text, renderMemoryBlock({ ...base, budget }).text);
+  assert.match(small.text, /第七页/);
+  assert.ok(small.tokens <= budget);
+});
+
 /** 造一条长度接近真实日记的文本（约 400 字，真实档案里单条常常两百到三百字） */
 function longText(tag) {
   return `${tag}：` + '这是那天他说的一件挺具体的事，我当时的反应是先愣了一下，然后才慢慢想明白他指的是什么。'.repeat(6);

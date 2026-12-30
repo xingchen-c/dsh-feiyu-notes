@@ -1471,6 +1471,167 @@ async function withReviewedGroup(run) {
   }, { seed });
 }
 
+function wakeForReview(h, id = 'wake', overrides = {}) {
+  const agent = h.makeAgent(id);
+  h.emit('agent/created', { agent });
+  h.emit('session/event', agent, { type: 'turn/start' });
+  h.emit('session/event', agent, { type: 'user/message', surfaceOp: 'append',
+    data: { source: { kind: 'schedule:whaletime', form: 'notice', wakeId: id }, content: [] }, ...overrides });
+  return { agent, render: () => agent.contexts[0].text(),
+    visit: (args = {}) => h.tools.get('feiyu_revisit').execute(args, { agent }) };
+}
+
+test('回望：只在新唤醒给机会，不触发固化，跨会话和重启限频，实际重读后才能留下', async () => {
+  await withReviewedGroup(async (h, read, initial, home) => {
+    const wake = wakeForReview(h);
+    const other = wakeForReview(h, 'other');
+    assert.match(wake.render(), /feiyu_revisit/);
+    assert.equal((await h.tools.get('feiyu_trace').execute({ id: 'd_book_1' }, wake)).ok, false);
+    assert.equal((await wake.visit({ action: '留下', ids: ['d_book_1'], text: '没核对过。' })).ok, false);
+    const opened = await wake.visit();
+    assert.equal(opened.ok, true, opened.text);
+    assert.deepEqual(JSON.parse(opened.text).rows.map(r => r.id), ['d_book_1', 'd_book_20']);
+    assert.doesNotMatch(wake.render(), /feiyu_revisit/);
+    assert.equal((await other.visit()).ok, false);
+    assert.equal((await wake.visit()).ok, false);
+    const item = { action: '留下', text: '从第一天到还书，我才明白蓝皮书的借书卡为什么在这里。' };
+    assert.equal((await wake.visit({ ...item, ids: ['d_book_1'] })).ok, false);
+    assert.equal((await wake.visit({ ...item, ids: ['d_book_1', 'd_book_9'] })).ok, false);
+    assert.equal((await wake.visit({ ...item, ids: ['d_book_1', 'd_book_20'] })).ok, true);
+    assert.equal((await wake.visit({ action: '查找', query: '借书卡' })).ok, false);
+    h.emit('agent/turn-stopping', wake);
+    const state = await read();
+    assert.deepEqual(state.groups, initial.groups);
+    assert.equal(state.retained.length, 1);
+    assert.equal(h.requests.length, 0);
+    const fresh = await seededHarness(home);
+    const again = wakeForReview(fresh);
+    assert.doesNotMatch(again.render(), /feiyu_revisit/);
+    assert.equal((await again.visit()).ok, false);
+    const ask = text => {
+      fresh.emit('session/event', again.agent, userEvent(text));
+      return again.render();
+    };
+    assert.match(ask('蓝皮书的借书卡呢？'), /当时的理解，不是定论；依据：2025-06-08、2025-07-08】从第一天/);
+    assert.doesNotMatch(ask('想吃饺子了'), /当时的理解|借书卡上的字迹/);
+    assert.doesNotMatch(ask('蓝皮书的借书卡，帮我改 app.js'), /当时的理解/);
+    const called = await fresh.tools.get('feiyu_recall').execute({ query: '蓝皮书的借书卡' }, again);
+    assert.equal(called.text, '');
+    assert.match(again.render(), /当时的理解/);
+    assert.equal(await fresh.provided.get('feiyuMemory').forget('d_book_20'), true);
+    assert.doesNotMatch(again.render(), /当时的理解/);
+    for (const file of ['progress.json', 'previous.json']) assert.doesNotMatch(JSON.stringify(await read(file)), /我才明白蓝皮书/);
+  });
+});
+
+test('回望：空闲读取进度写入失败不授权留下，恢复后允许空手结束，隔日可再读', async () => {
+  await withReviewedGroup(async (h, read, state, home) => {
+    const dir = path.join(dataDirFor(home), 'review');
+    const wake = wakeForReview(h);
+    const backup = path.join(dir, 'previous.json');
+    await mkdir(backup);
+    assert.equal((await wake.visit()).ok, false);
+    await rm(backup, { recursive: true });
+    assert.equal((await wake.visit({ action: '留下', text: '没看见。', ids: ['d_book_1'] })).ok, false);
+    assert.deepEqual(await read(), state);
+    assert.equal((await wake.visit()).ok, true);
+    h.emit('session/event', wake.agent, { type: 'turn/end' });
+    const after = await read();
+    assert.equal(after.retained, undefined);
+    assert.equal(after.lastVisit.cursor, 1);
+    after.lastVisit.at -= 86400001;
+    await writeFile(path.join(dir, 'progress.json'), JSON.stringify(after));
+    const next = wakeForReview(await seededHarness(home));
+    assert.match(next.render(), /feiyu_revisit/);
+    assert.deepEqual(JSON.parse((await next.visit()).text).rows.map(r => r.id), ['d_book_19', 'd_book_20']);
+    assert.equal((await read()).lastVisit.cursor, 2);
+  });
+});
+
+test('回望：非鲸时、重放、别记和结束后均未授权，真人插入立即撤销空闲权限', async () => {
+  await withReviewedGroup(async (h, read, state) => {
+    for (const [i, override] of [{ sourceEventSeqs: [1] }, { surfaceOp: 'replace' },
+      { data: { source: { kind: 'whaletime:rest' } } }, { data: { source: { kind: 'schedule:whaletime' } } }].entries()) {
+      const wake = wakeForReview(h, `bad${i}`, override);
+      assert.doesNotMatch(wake.render(), /feiyu_revisit/);
+      assert.equal((await wake.visit()).ok, false);
+    }
+    for (const event of [userEvent('别记'), userEvent('你好'), { type: 'turn/end' }]) {
+      const wake = wakeForReview(h, `test-${event.type}`);
+      h.emit('session/event', wake.agent, event);
+      assert.equal((await wake.visit()).ok, false);
+      assert.doesNotMatch(wake.render(), /feiyu_revisit/);
+    }
+    for (const msg of ['回望手记\n别记', '查看整理进度', '整理全部手记', '想回望手记']) {
+      assert.equal((await reviewTurn(h, msg).call('revisit')).ok, false);
+    }
+    assert.deepEqual(await read(), state);
+  });
+});
+
+test('回望：可以自行挑原稿，列出的其他草稿不算读过，删除修正依据不恢复旧判断', async () => {
+  await withReviewedGroup(async (h, read) => {
+    const start = reviewTurn(h, '回望手记');
+    const { choices } = await start.ok('revisit', { group: 1 });
+    const item = { action: '留下', text: '我还记得借书卡反面的蓝色记号。', ids: ['d_book_4'] };
+    assert.equal((await start.call('revisit', item)).ok, false);
+    const { key } = choices.find(n => n.ids.includes('d_book_4'));
+    const page = await start.ok('revisit', { key });
+    assert.equal(page.focus.key, key);
+    await start.ok('revisit', item);
+    const edit = reviewTurn(h, '回望手记');
+    const [kept] = (await edit.ok('revisit')).retained;
+    await edit.ok('revisit', { key: kept.key });
+    await edit.ok('revisit', { key: kept.key, action: '修正', text: '我可能记错了蓝色记号的位置。', ids: ['d_book_4', 'd_book_20'] });
+    await h.provided.get('feiyuMemory').forget('d_book_20');
+    assert.equal((await read()).retained[0].needsReview, true);
+    const agent = h.makeAgent('after-delete');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', agent, userEvent('借书卡上的蓝色记号？'));
+    assert.doesNotMatch(agent.contexts[0].text(), /当时的理解/);
+  });
+});
+
+test('回望：手动追溯两端、修正、放下，不自动转正原稿或改写全局回顾', async () => {
+  await withReviewedGroup(async (h, read, state, home) => {
+    const notes = (await reviewTurn(h, '继续整理手记').ok('review')).notes;
+    state.overview = { pages: [[notes[1].key, notes[2].key]],
+      final: [{ kind: '感想', stage: '全局沉淀', text: '从第一天到后来，我都记得。', ids: ['d_book_20'],
+        sources: [(await h.provided.get('feiyuMemory').snapshot()).diary.map(entryRef).at(-1)] }] };
+    await writeFile(path.join(dataDirFor(home), 'review/progress.json'), JSON.stringify(state));
+    const start = reviewTurn(h, '回望手记');
+    const page = await start.ok('revisit');
+    assert.equal(page.focus.stage, '全局沉淀');
+    assert.deepEqual(page.rows.map(r => r.id), ['d_book_20', 'd_book_1', 'd_book_2']);
+    const find = await start.ok('revisit', { action: '查找', query: '第9张借书卡' });
+    assert.deepEqual(find.rows.map(r => r.id), ['d_book_9']);
+    const item = { action: '留下', text: '从第一天到后来，我在意的是那张蓝皮书借书卡。', ids: ['d_book_20'] };
+    assert.equal((await start.call('revisit', item)).ok, false);
+    item.ids.push('d_book_9');
+    assert.equal((await start.call('revisit', { ...item, text: '别记这句话。' })).ok, false);
+    await start.ok('revisit', item);
+    const panel = async () => JSON.parse((await h.callRoute('/feiyu-notes/state')).body).reviews;
+    assert.deepEqual((await panel()).slice(0, 2).map(r => r.status), ['retained', 'active']);
+    assert.equal((await panel())[0].origin, 'revisit');
+    const change = reviewTurn(h, '回望手记');
+    const [{ key }] = (await change.ok('revisit')).retained;
+    const edit = { action: '修正', key, text: '我舍不得的是那段借书时光。', ids: item.ids };
+    assert.equal((await change.call('revisit', edit)).ok, false);
+    await change.ok('revisit', { key });
+    await change.ok('revisit', edit);
+    assert.equal((await panel())[0].versions.length, 2);
+    const release = reviewTurn(h, '回望手记');
+    const newKey = (await release.ok('revisit')).retained[0].key;
+    await release.ok('revisit', { key: newKey });
+    await release.ok('revisit', { ...edit, action: '放下', key: newKey, text: '那只是当时的猜想。' });
+    assert.equal((await panel())[0].status, 'withdrawn');
+    assert.deepEqual((await read()).overview, state.overview);
+    assert.equal(h.requests.length, 0);
+    assert.equal(await h.provided.get('feiyuMemory').burn(), true);
+    assert.deepEqual(await read(), { groups: [] });
+  });
+});
+
 test('host: 整理手记跨组追溯未读后续，旧七条原样保留，修订不推进组别', async () => {
   await withReviewedGroup(async (h, read, original, home) => {
     const turn = reviewTurn(h, '继续整理手记');
