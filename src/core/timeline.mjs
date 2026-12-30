@@ -94,28 +94,47 @@ export function softWhen(createdAt, now = Date.now()) {
  *  - "那天 / 这天" —— 叙述性的，读起来不跟前缀打架
  *  - "生日 / 春节" 之类的名词 —— 那是事件不是时点
  */
-const DEICTIC = /(今天|今日|今儿|昨天|昨日|昨儿|前天|前日|今早|今晨|今上午|今晚|昨早|昨晚|刚才|刚刚)/g;
+const DEICTIC = /(?:今天|今日|今儿|昨天|昨日|昨儿|前天|前日|今早|今晨|今上午|今晚|昨早|昨晚|刚才|刚刚)/g;
 
 /** 句首的时间词要连它后面的顿挫一起吃掉，免得留下一个光秃秃的逗号 */
 const DEICTIC_LEADING =
   /^\s*(?:今天|今日|今儿|昨天|昨日|昨儿|前天|前日|今早|今晨|今上午|今晚|昨早|昨晚|刚才|刚刚)\s*[，,、]*\s*/;
 
+const SCOPED_TIME = {
+  今天: '当天', 今日: '当日', 今儿: '当天',
+  昨天: '前一天', 昨日: '前一天', 昨儿: '前一天', 前天: '前两天', 前日: '前两天',
+  今早: '当天早上', 今晨: '当天早晨', 今上午: '当天上午', 今晚: '当晚',
+  昨早: '前一天早上', 昨晚: '前一晚', 刚才: '当时', 刚刚: '当时',
+};
+
+// 限定语境里的时间是要求的一部分，不能和普通叙事的时间一起摘掉。
+function preserveTimeScope(text) {
+  return text.replace(DEICTIC, (word, offset) => {
+    const before = text.slice(0, offset);
+    const after = text.slice(offset + word.length);
+    const limited = /(?:只限|仅限|限于|限在|只在|仅在|只|仅|就)(?:在)?\s*$/.test(before);
+    const request = /^[\s，,「『“"']*(?:早上|上午|中午|下午|傍晚|晚上|夜里)?\s*(?:(?:我们|你们|他们|她们|大家|他|她|我|你)[\s，,]*)?(?:先|暂时|暂且|就)?(?:别|不要|不想|不愿|不打算|不必|不用|无需|不能|不准|不许|只想|只要|只需)/.test(after);
+    const positiveRequest = /^[\s，,「『“"']*(?:早上|上午|中午|下午|傍晚|晚上|夜里)?\s*(?:你[\s，,]*)?(?:先|直接|就)(?:听|给|陪)我/.test(after);
+    return limited || request || positiveRequest ? SCOPED_TIME[word] : word;
+  });
+}
+
 /**
- * 把正文里"相对于写入时刻"的时间词摘掉。
+ * 摘掉叙事里的多余时间词，限定语境则改为相对于写入当天的说法。
  *
  * 为什么在**渲染时**摘、而不是只靠提示词约束：
  *
  *  1. 老档案里已经烤进去一堆"今天"，不可能为此重写用户的记忆
  *  2. 模型不可能 100% 听话，得有一道兜底
  *  3. 摘掉之后正文变成"他让我写个东西……"，而时间由前缀给 ——
- *     **时间只在一处生成**，这才是那个读者要的东西
+ *     限定本身仍需保留，例如「今天别给建议」改为「当天别给建议」
  *
  * @param {string} text
  * @returns {string} 摘干净之后仍然像人话的正文
  */
 export function stripTimeWords(text) {
   if (typeof text !== 'string') return '';
-  const original = text.trim();
+  const original = preserveTimeScope(text.trim());
   let s = original.replace(DEICTIC_LEADING, '');
   s = s.replace(DEICTIC, '');
   s = s.replace(/^\s*[，,、]+\s*/, '').replace(/\s{2,}/g, ' ').trim();

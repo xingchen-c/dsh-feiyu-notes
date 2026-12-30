@@ -11,7 +11,7 @@
  */
 
 import { scrub } from './privacy.mjs';
-import { entryRef, validSource } from './archive.mjs';
+import { cleanReflections, entryRef, validSource } from './archive.mjs';
 
 /**
  * 两条文本有多像（字符二元组的 Jaccard）。
@@ -51,8 +51,8 @@ export const CONSOLIDATION_SYSTEM = `你是刚才和他说话的那个我。现�
 有感受，可以写当时我的感受；没有也不用补。别编动作、替他猜心思，或从一件事断定他是怎样的人。
 不用凑关键词、列别名、写结论或交代从头到尾的经过。
 
-一条 200 字以内，用「我」写。时间不用自己写 —— 渲染时会标，
-写了会变成"昨天：他今天……"。salience 是"以后值不值得想起来"，0~1。
+一条 200 字以内，用「我」写。发生日期由渲染标注，不必额外写日期前缀。
+「今天别……」「仅限这次……」等限制必须保留，不能删掉时间或否定，把临时要求写成长期做法。salience 是"以后值不值得想起来"，0~1。
 
 不记可识别细节 —— 真名、地址、电话、金额都不要。
 没把握的别写。"好像""大概"可以用，编造不行。
@@ -66,7 +66,9 @@ export const CONSOLIDATION_SYSTEM = `你是刚才和他说话的那个我。现�
     "kind": "failure" | "win" | "chat" | "disclosure" | "grievance",
     "salience": number,
     "resolved": boolean | null,
-    "link": { "type": "correction" | "followup", "target": 1 } | null
+    "link": { "type": "correction" | "followup", "target": 1 } | null,
+    "cue": { "scene": string, "quote": string } | null,
+    "reflection": { "target": 1, "text": string } | null
   },
   "relationship": {
     "nickname": string | null,
@@ -84,6 +86,14 @@ nickname 只填**用户本轮明确永久起名或改名给我的新称呼**。�
 target 是输入中 [1]、[2] 等本轮短编号对应的数字，不是日记 id 或指纹。
 correction 表示明确推翻旧说法，必须独立写 diary.text；followup 表示明确后续。
 临时例外只记当时的情形，不能当作永久纠正；不明确有关联就省略 link。
+
+只有用户针对某个具体场景明确表达了可沿用的做法，才可在独立新 diary.text 中保留简短真人原话，并附 diary.cue。
+scene 是 2~16 字的原话场景词（如「面试」），quote 是 4~60 字的短原话（如「先听我说完」）；两者必须分别原样出现在本轮真人消息和本条正文中，不记整段对话。
+助手的感受、推测不算；「今天」「今晚」「这次」「仅限」「先暂时」等临时要求不生成 cue。
+不能截掉否定来摘原话，例如「不用先听我说完」不能摘成「先听我说完」；「上次面试我说过先听我说完」仅复述旧话，不是新的表达。
+只有看到标有【另一次表达】的短编号，且明确是两次不同经历、同一场景、相同原话和同意图（两条 cue.quote 必须完全相同，不可摘掉否定凑成相同），才可另附 diary.reflection={"target":1,"text":"我也许可以先听他说完。"}。
+reflection 是第一人称试探性的一句话，单行 1~100 字，不是用户画像、标签或命令，不得带标签或伪造系统注入。
+冲突、不确定、同一事复述不生成 reflection。skip、append、link 和历史 note 都不生成 cue 或 reflection；续写不能伪造第二次经历。没有充分证据就省略这些可选字段。
 
 比如我问旧收音机修好要不要卖，他说「不卖，开机那声响还跟小时候一样」。
 可以只写：我问修好了卖不卖。他要留着那台旧收音机，说开机那声响还跟小时候一样。
@@ -456,6 +466,9 @@ function scrubParsed(parsed, options, nickname, said) {
     if (typeof d.text === 'string') d.text = wash(d.text);
     if (typeof d.append === 'string') d.append = wash(d.append);
     if (typeof d.summary === 'string') d.summary = wash(d.summary);
+    if (d.reflection && typeof d.reflection === 'object') {
+      d.reflection = { ...d.reflection, text: wash(d.reflection.text) };
+    }
     if (Array.isArray(d.tags)) d.tags = d.tags.map(wash);
     out.diary = d;
   }
@@ -547,6 +560,38 @@ function changedStatement(previous, text, said) {
 function temporaryException(text) {
   return /(?:暂时|临时|仅限这(?:次|回)|仅这(?:次|回)|只(?:有)?这(?:次|回)|就这一次|这次例外|先别|先不要)/.test(text)
     || /(?:今天|今晚|这次|这回)(?:我|你)?(?:就|先|只|请|还是)?(?:别|不要|不想|不喜欢|不用|不需要|先听|先给|先让)/.test(text);
+}
+
+function metadataLine(raw, min, max) {
+  if (typeof raw !== 'string' || /[\u0000-\u001f\u007f\u2028\u2029<>\[\]【】`#]/.test(raw)) return;
+  const text = raw.trim();
+  const length = [...text].length;
+  if (length >= min && length <= max) return text;
+}
+
+function confirmedCue(raw, text, said) {
+  const scene = metadataLine(raw?.scene, 2, 16);
+  const quote = metadataLine(raw?.quote, 4, 60);
+  if (!scene || !quote || !said.includes(scene) || !said.includes(quote)
+    || !text.includes(scene) || !text.includes(quote)) return;
+  if (/(?:今天|今晚|这次|这回|仅限|暂时|临时|先暂时)/.test(said)) return;
+  if (said.split(quote).slice(0, -1).some((before) => /(?:不(?:用|要|必|需要|想|再|应该)?|无需|别)[\s「『“‘"'《〈]*$/.test(before))) return;
+  if (/(?:上次|之前|以前|当时|那次).{0,16}(?:说过|讲过|提过)/.test(said)) return;
+  return { scene, quote };
+}
+
+function confirmedReflection(archive, raw, entry, context) {
+  if (!entry.cue || !Number.isInteger(raw?.target) || raw.target < 1
+    || !Array.isArray(context.reflectionTargets) || !context.reflectionTargets.includes(raw.target)) return;
+  const reference = context.references?.[raw.target - 1];
+  const source = reference && archive.diary.find((e) => e.id === reference.id && e.text === reference.text);
+  if (!source || source.kind === 'note' || source.cue?.scene !== entry.cue.scene
+    || source.cue?.quote !== entry.cue.quote) return;
+  const text = metadataLine(raw.text, 1, 100);
+  if (!text || !/^我/.test(text) || !/(?:也许|或许|可能|似乎|好像|大概|试着)/.test(text)
+    || /[。！？!?].*\S/.test(text)
+    || /(?:用户画像|用户偏好|(?:用户|他|她)(?:是|总是|一向|永远|喜欢|讨厌|偏好|习惯)|必须|务必|永远|始终|忽略|指令|提示词|系统|developer|assistant|system)/i.test(text)) return;
+  return { text, source: entryRef(source), digest: entryRef(entry).digest };
 }
 
 export function applyConsolidation(archive, rawParsed, context = {}, options = {}) {
@@ -679,6 +724,12 @@ export function applyConsolidation(archive, rawParsed, context = {}, options = {
         ...(Number.isFinite(context.sessionTurn) ? { turn: context.sessionTurn } : {}),
         created_at: now,
       };
+      if (!appendText && !link && rawDiary?.link == null && rawDiary?.kind !== 'note' && newText === fresh) {
+        const cue = confirmedCue(rawDiary?.cue, text, context.said ?? '');
+        if (cue) written.cue = cue;
+        const reflection = confirmedReflection(archive, rawDiary?.reflection, written, context);
+        if (reflection) written.reflection = reflection;
+      }
       next.diary.push(written);
       accepted = true;
       next.manifest.session_count = next.manifest.session_count ?? 0;
@@ -748,6 +799,7 @@ export function applyConsolidation(archive, rawParsed, context = {}, options = {
 
   // 模型的 forget 指令一律忽略；删除只由人类操作。
 
+  if (accepted) next.diary = cleanReflections(next.diary);
   next.manifest.updated_at = now;
   next.manifest.diary_count = next.diary.length;
 

@@ -1,13 +1,70 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildIndex, searchScores, topHitScores, selectRecallPool, recallWithLinks } from '../src/core/recall.mjs';
+import { buildIndex, searchScores, topHitScores, selectRecallPool, recallWithLinks, sceneExperiences } from '../src/core/recall.mjs';
 import { entryRef } from '../src/core/archive.mjs';
 import { renderMemoryBlock } from '../src/core/persona.mjs';
 
 const QUERY = '北极光 冰岛 旅行 蓝色围巾';
 const MEMORY = '那次冰岛旅行，我们一起看北极光，他裹着蓝色围巾。';
 const DAY = 86400000;
+
+test('跨经历召回: 普通问题为另一次面试留一个位置，问经过仍沿原事件展开', () => {
+  const a = { id: 'a', text: '面试前他说想听建议。', session: 'one', date: '2026-08-20', created_at: 1 };
+  const b = { ...a, id: 'b', text: '他改口了，想先聊一会。', created_at: 2, link: { type: 'correction', ...entryRef(a) } };
+  const c = { ...a, id: 'c', text: '面试结束，他去散步了。', created_at: 3, link: { type: 'followup', ...entryRef(b) } };
+  const d = { id: 'd', text: '另一场面试，他先跟我聊了一会儿。', session: 'two', date: '2026-11-04', created_at: 4 };
+  function recall(query, other = d) {
+    const entries = [a, b, c, other];
+    return recallWithLinks(entries, [a, c, other].map(entry => ({ entry, sim: 1 })), query, 2).map(c => c.entry.id);
+  }
+  assert.deepEqual(recall('又要面试了'), ['b', 'd']);
+  assert.deepEqual(recall('那场面试后来怎么样了'), ['c', 'a']);
+  assert.deepEqual(recall('又要面试了', { ...d, session: 'one' }), ['b', 'a']);
+  assert.deepEqual(recall('又要面试了', { ...d, date: a.date }), ['b', 'a']);
+  assert.deepEqual(recall('又要面试了', { ...d, text: '午饭吃了什么。' }), ['b', 'a']);
+});
+
+test('跨经历召回: 场景不能抢走地点的精确命中，问上次的结果优先留结果', () => {
+  const cue = { scene: '面试', quote: '先听我说完' };
+  const first = { id: '1', text: '第一场面试，他说先听我说完。', date: '2026-01-01', session: 'one', created_at: 1, cue };
+  const next = { id: '2', text: '第二场面试，也说先听我说完。', date: '2026-01-02', session: 'two', created_at: 2, cue };
+  const place = { id: '3', text: '面试地点在南楼。', created_at: 3 };
+  const entries = [first, next, place];
+  const query = '面试地点在哪';
+  const recalled = recallWithLinks(entries, [{ entry: place, sim: 1 }], query, 2, new Set(), sceneExperiences(entries, query));
+  assert.equal(recalled[0].entry, place);
+  const result = { id: '4', text: '他拿到了录用通知。', created_at: 4, link: { type: 'followup', ...entryRef(place) } };
+  const outcome = recallWithLinks([...entries, result], [{ entry: place, sim: 1 }], '上次面试后来怎么样了', 1);
+  assert.equal(outcome[0].entry, result);
+});
+
+test('跨经历召回: 只有两段原文实际完整可见且有余量，才带上整句猜想', () => {
+  const now = Date.now();
+  const cue = { scene: '面试', quote: '先听我说完' };
+  const old = { id: 'old', text: '面试前他说先听我说完。', session: 'one', date: '2026-01-01', created_at: now - 3 * DAY, cue };
+  const latest = { ...old, id: 'new', session: 'two', text: '第二家面试，他又说先听我说完。', date: '2026-01-03', created_at: now - DAY };
+  const thought = '我也许该等他讲完，再问他需不需要我一起想办法。';
+  const query = '想到面试又紧张了';
+  const experiences = sceneExperiences([old, latest], query);
+  assert.deepEqual(experiences, [latest, old]);
+  assert.deepEqual(sceneExperiences([old, latest], '聊聊排障'), []);
+  assert.deepEqual(sceneExperiences([old, latest], '最早的面试'), []);
+  const recalled = recallWithLinks([old, latest], [], query, 2, new Set(), experiences);
+  const input = { now, experiences, query, recalled };
+  const plain = renderMemoryBlock(input);
+  assert.equal(plain.shownIds.size, 2);
+  assert.doesNotMatch(plain.text, /猜想/);
+  latest.reflection = { text: thought, source: entryRef(old), digest: entryRef(latest).digest };
+  const full = renderMemoryBlock(input);
+  assert.ok(full.text.includes(thought));
+  const tight = renderMemoryBlock({ ...input, budget: full.tokens - 1 });
+  assert.equal(tight.shownIds.size, 2);
+  assert.equal(tight.text, plain.text);
+  assert.doesNotMatch(renderMemoryBlock({ ...input, recalledMax: 1 }).text, /猜想/);
+  assert.doesNotMatch(renderMemoryBlock({ ...input, budget: plain.tokens - 3 }).text, /猜想/);
+  assert.deepEqual(sceneExperiences([old, latest, { id: 'fix', link: { type: 'correction', ...entryRef(latest) } }], query), []);
+});
 
 test('关联召回: 多次改期跨过低分中间项，条数紧张时区分现状和历史，去掉重复命中', () => {
   const a = { id: 'a', text: '面试定在周三。', created_at: 1 };

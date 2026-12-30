@@ -968,6 +968,92 @@ test('host: 最近的日记只补新增和续写，成功压缩后恢复完整�
   }, { seed });
 });
 
+test('host: 另一次表达只用本轮可见原话，重启后按场景想起，删源后撤回', async () => {
+  const seed = createEmptyArchive(NOW);
+  const cue = { scene: '面试', quote: '先听我说完' };
+  const thought = '我也许可以等他说完，再问他想不想听建议。';
+  const prior = normalizeDiaryEntry({ id: 'd_before', session: 'spring', created_at: NOW - 7 * 86400000,
+    text: '第一回面试前，他说「先听我说完」。我把想说的话先咽了回去。', summary: '第一回', cue });
+  seed.diary.push(prior);
+  await withHome(async home => {
+    const load = async (id, recallFanout = 2) => {
+      const h = makeHarness();
+      apply(h.ctx, { dataDir: dataDirFor(home), recentEntries: 0, recallFanout });
+      const svc = h.provided.get('feiyuMemory');
+      await svc.snapshot();
+      const agent = h.makeAgent(id);
+      h.emit('agent/created', { agent });
+      const ask = (text, seq = 1) => {
+        h.emit('session/event', { id }, userEvent(text, seq));
+        return agent.contexts[0].text();
+      };
+      return { h, agent, svc, ask };
+    };
+    const { h, agent, svc, ask } = await load('summer');
+    assert.match(ask('另一家也约了面试，先听我说完，再给建议。'), /第一回面试/);
+    h.setReply(JSON.stringify({ diary: { text: '另一家约了面试。他说「先听我说完」，我没急着接话。',
+      summary: '第二回', cue, reflection: { target: 1, text: thought } } }));
+    h.emit('agent/turn-stopping', { agent });
+    const next = (await svc.snapshot()).diary.at(-1);
+    assert.deepEqual(next.reflection, { text: thought, source: entryRef(prior), digest: entryRef(next).digest });
+    const prompt = h.requests.find(r => r.purpose === 'feiyu-notes-consolidate').messages[0].content[0].text;
+    assert.match(prompt, /\[1\].*【另一次表达】面试：「先听我说完」/);
+    assert.doesNotMatch(prompt, /d_before|咽了回去/);
+    assert.equal(h.requests.filter(r => !r.purpose.includes('summary')).length, 2);
+
+    const short = await load('small', 1);
+    assert.doesNotMatch(short.ask('面试又要开始了'), /我也许/);
+    const after = await load('autumn');
+    const text = after.ask('想到面试又紧张了');
+    assert.match(text, /第一回面试/);
+    assert.match(text, /另一家约了面试/);
+    assert.ok(text.includes(thought));
+    assert.doesNotMatch(after.ask('帮我定位一个程序崩溃的问题', 2), /我也许/);
+    assert.doesNotMatch(after.ask('面试这次直接给我三个办法', 3), /我也许/);
+    assert.doesNotMatch(after.ask('面试最早我是怎么说的', 4), /我也许/);
+    assert.ok(after.ask('又要面试了', 5).includes(thought));
+    assert.equal(after.h.requests.length, 0);
+    assert.equal(await after.svc.forget(prior.id), true);
+    assert.doesNotMatch(after.agent.contexts[0].text(), /第一回面试|我也许/);
+    const restored = await load('winter');
+    assert.equal((await restored.svc.snapshot()).diary.at(-1).reflection, undefined);
+    assert.doesNotMatch(restored.ask('面试又要开始了'), /第一回面试|我也许/);
+  }, { seed });
+});
+
+test('host: 改口后即使再删掉更正，也不会自动恢复过去的判断', async () => {
+  const seed = createEmptyArchive(NOW);
+  const cue = { scene: '面试', quote: '先听我说完' };
+  for (const [i, text] of ['聊起面试，他说先听我说完。', '下一场面试，他又说先听我说完。'].entries()) {
+    seed.diary.push(normalizeDiaryEntry({ id: `d_old_${i}`, text, summary: text, cue,
+      created_at: NOW - (7 - i * 3) * 86400000, session: `prior_${i}` }));
+  }
+  const [first, last] = seed.diary;
+  last.reflection = { text: '我也许应该多听一会儿。', source: entryRef(first), digest: entryRef(last).digest };
+  await withHome(async home => {
+    const h = makeHarness(JSON.stringify({ diary: { text: '他改口了，以后面试不用等，先给建议。',
+      summary: '改口', link: { type: 'correction', target: 1 } } }));
+    apply(h.ctx, { dataDir: dataDirFor(home), recentEntries: 0, recallFanout: 3 });
+    const svc = h.provided.get('feiyuMemory');
+    await svc.snapshot();
+    const agent = h.makeAgent('change');
+    h.emit('agent/created', { agent });
+    h.emit('session/event', { id: agent.id }, userEvent('又要面试了'));
+    assert.match(agent.contexts[0].text(), /多听一会儿/);
+    h.emit('session/event', { id: agent.id }, userEvent('以后聊面试不用等我说完，先给建议。', 2));
+    assert.doesNotMatch(agent.contexts[0].text(), /多听一会儿/);
+    h.emit('agent/turn-stopping', { agent });
+    const changed = (await svc.snapshot()).diary;
+    assert.equal(changed.at(-1).link.id, last.id);
+    assert.equal(changed.find(e => e.id === last.id).reflection, undefined);
+    await svc.forget(changed.at(-1).id);
+    h.emit('session/event', { id: agent.id }, userEvent('又要面试了', 3));
+    const text = agent.contexts[0].text();
+    assert.match(text, /下一场面试/);
+    assert.doesNotMatch(text, /多听一会儿|先给建议/);
+  }, { seed });
+});
+
 test('host: 本轮可见旧事用短编号关联，重启后从旧措辞找回更正与后续，主动翻阅也遵守条数', async () => {
   const seed = createEmptyArchive(NOW);
   const original = normalizeDiaryEntry({ id: 'd_old', text: '他说面试焦虑时，直接给他建议。', session: 'old', created_at: NOW - 86400000 });

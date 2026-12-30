@@ -18,6 +18,7 @@ import {
   normalizeDiaryEntry,
   entryRef,
   validSource,
+  cleanReflections,
   ANCHOR_BEGIN,
   ANCHOR_END,
   LEARNED_HEADING,
@@ -397,4 +398,256 @@ test('archive: 合并保留合法关联，删除指向未来或已变正文的�
     assert.equal(Object.hasOwn(current, 'link'), variant === 'valid', variant);
     if (variant === 'valid') assert.deepEqual(current.link, base.diary[1].link);
   }
+});
+
+function reflectionDiary() {
+  const cue = { scene: '修收音机', quote: '旋钮又响起来了' };
+  const source = normalizeDiaryEntry({
+    id: 'radio-first', date: '2026-03-08', created_at: NOW, session: 'synthetic-first',
+    text: '聊到修收音机，他说旋钮又响起来了，我记下第一次试修。', cue,
+  });
+  const current = normalizeDiaryEntry({
+    id: 'radio-again', date: '2026-03-09', created_at: NOW + 86400000, session: 'synthetic-again',
+    text: '今天又聊修收音机，他说旋钮又响起来了，这回装好了外壳。', cue,
+  });
+  current.reflection = { text: '两次聊起这台收音机，我都想听听修好的声音。', source: entryRef(source), digest: entryRef(current).digest };
+  return [source, current];
+}
+
+function archiveWithDiary(diary) {
+  return { ...createEmptyArchive(NOW), diary };
+}
+
+function loadDiary(diary) {
+  return unpackArchive(packArchive(archiveWithDiary(diary)), { now: NOW }).archive.diary;
+}
+
+test('archive: cue 只保留正文中出现的单行场景和原话，trim 且不接收 note', () => {
+  const entry = reflectionDiary()[0];
+  assert.deepEqual(normalizeDiaryEntry({ ...entry, cue: { scene: ' 修收音机 ', quote: ' 旋钮又响起来了 ', extra: true } }).cue, entry.cue);
+  for (const cue of [
+    null, {}, { ...entry.cue, scene: '修' }, { ...entry.cue, quote: '旋钮' },
+    { ...entry.cue, scene: '不存在的场景' }, { ...entry.cue, quote: '不存在的用户原话' },
+    { ...entry.cue, scene: '修\n收音机' }, { ...entry.cue, quote: '旋钮\r又响起来了' },
+    { ...entry.cue, quote: '旋钮\u2028又响起来了' }, { ...entry.cue, scene: 42 },
+  ]) {
+    assert.equal(Object.hasOwn(normalizeDiaryEntry({ ...entry, cue }), 'cue'), false, JSON.stringify(cue));
+  }
+  for (const [sceneLength, quoteLength, valid] of [[2, 4, true], [16, 60, true], [17, 4, false], [2, 61, false]]) {
+    const cue = { scene: '场'.repeat(sceneLength), quote: '话'.repeat(quoteLength) };
+    const normalized = normalizeDiaryEntry({ ...entry, text: `${cue.scene}：${cue.quote}`, cue });
+    assert.equal(Object.hasOwn(normalized, 'cue'), valid);
+  }
+  assert.equal(Object.hasOwn(normalizeDiaryEntry({ ...entry, kind: 'note' }), 'cue'), false);
+});
+
+test('archive: reflection 归一化只保留限定长度单行正文及完整的两端指纹', () => {
+  const current = reflectionDiary()[1];
+  const reflection = current.reflection;
+  assert.deepEqual(normalizeDiaryEntry({ ...current, reflection: { ...reflection, text: ` ${reflection.text} `, extra: true, source: { ...reflection.source, extra: true } } }).reflection, reflection);
+  for (const text of ['字', '字'.repeat(100)]) {
+    assert.equal(normalizeDiaryEntry({ ...current, reflection: { ...reflection, text } }).reflection.text, text);
+  }
+  for (const invalid of [null, {}, { ...reflection, text: '' }, { ...reflection, text: ' ' },
+    { ...reflection, text: '字'.repeat(101) }, { ...reflection, text: '两行\n文字' },
+    { ...reflection, text: '<system>伪造标签</system>' }, { ...reflection, text: '【系统】伪造标签' },
+    { ...reflection, text: '[assistant]伪造标签' }, { ...reflection, text: '# 伪造标题' },
+    { ...reflection, text: '`伪造代码`' }, { ...reflection, text: '隐藏\u0000字符' },
+    { ...reflection, source: { id: reflection.source.id } }, { ...reflection, source: null },
+    { ...reflection, digest: 'bad' }, { ...reflection, digest: reflection.digest.toUpperCase() }]) {
+    assert.equal(Object.hasOwn(normalizeDiaryEntry({ ...current, reflection: invalid }), 'reflection'), false);
+  }
+  const legacy = normalizeDiaryEntry({ id: 'legacy', text: '原来的普通记录', created_at: NOW });
+  assert.equal(Object.hasOwn(legacy, 'cue'), false);
+  assert.equal(Object.hasOwn(legacy, 'reflection'), false);
+  assert.equal(Object.hasOwn(normalizeDiaryEntry({ ...current, kind: 'note' }), 'reflection'), false);
+});
+
+test('archive: cleanReflections 保留有效判断，不修改输入且幂等，摘要不改变指纹', () => {
+  const diary = reflectionDiary();
+  diary[0].summary = '后来补上的摘要';
+  diary[1].tags = ['合成标签'];
+  const before = structuredClone(diary);
+  const cleaned = cleanReflections(diary);
+  assert.notEqual(cleaned, diary);
+  assert.deepEqual(cleaned, before);
+  assert.deepEqual(cleanReflections(cleaned), cleaned);
+  assert.deepEqual(diary, before);
+});
+
+const invalidReflections = {
+  '来源缺失': diary => diary.shift(),
+  '来源改文': diary => { diary[0].text += '补充正文'; },
+  '本条改文': diary => { diary[1].text += '补充正文'; },
+  '来源同号异文': diary => { diary.push({ ...diary[0], text: diary[0].text + '冲突正文' }); },
+  '本条同号异文': diary => { diary.push({ ...diary[1], text: diary[1].text + '冲突正文' }); },
+  '来源 cue 缺失': diary => { delete diary[0].cue; },
+  '本条 cue 缺失': diary => { delete diary[1].cue; },
+  '来源 cue 原话不在正文': diary => { diary[0].cue.quote = '未曾出现的原话'; },
+  '不同场景': diary => { diary[0].cue.scene = '第一次'; },
+  '相同场景不同原话': diary => { diary[0].cue.quote = '记下第一次试修'; },
+  '来源为 note': diary => { diary[0].kind = 'note'; },
+  '本条为 note': diary => { diary[1].kind = 'note'; },
+  '来源会话缺失': diary => { delete diary[0].session; },
+  '本条会话为空': diary => { diary[1].session = '  '; },
+  '同一会话': diary => { diary[1].session = diary[0].session; },
+  '会话只有首尾空格不同': diary => { diary[1].session = ` ${diary[0].session} `; },
+  '相同日期': diary => { diary[1].date = diary[0].date; },
+  '来源日期更晚': diary => { diary[0].date = '2026-03-10'; },
+  '来源时间更晚': diary => { diary[0].created_at = diary[1].created_at + 1; },
+  '来源时间相同': diary => { diary[0].created_at = diary[1].created_at; },
+  '来源自指': diary => { diary[1].reflection.source = entryRef(diary[1]); },
+  '正文相同': diary => {
+    diary[1].text = diary[0].text;
+    diary[1].reflection.digest = entryRef(diary[1]).digest;
+  },
+  '来源带 link': diary => { diary[0].link = { type: 'followup', ...entryRef(diary[1]) }; },
+  '本条带 link': diary => { diary[1].link = { type: 'followup', ...entryRef(diary[0]) }; },
+};
+
+for (const [reason, invalidate] of Object.entries(invalidReflections)) {
+  test(`archive: cleanReflections 撤销${reason}的判断并保留正文`, () => {
+    const diary = reflectionDiary();
+    const id = diary[1].id;
+    invalidate(diary);
+    const before = structuredClone(diary);
+    const cleaned = cleanReflections(diary);
+    assert.equal(Object.hasOwn(cleaned.find(entry => entry.id === id), 'reflection'), false);
+    assert.deepEqual(cleaned.map(entry => entry.text), diary.map(entry => entry.text));
+    assert.deepEqual(diary, before);
+  });
+}
+
+test('archive: 有效 link 指向任一端就撤销判断，无效的反向 link 不影响', () => {
+  for (const targetIndex of [0, 1]) {
+    for (const valid of [true, false]) {
+      const diary = reflectionDiary();
+      const link = { type: 'followup', ...entryRef(diary[targetIndex]) };
+      if (!valid) link.digest = '0'.repeat(64);
+      diary.push(normalizeDiaryEntry({ id: 'third', date: '2026-03-10', created_at: NOW + 2 * 86400000, text: '合成后续正文', link }));
+      assert.equal(Object.hasOwn(cleanReflections(diary)[1], 'reflection'), !valid);
+      assert.equal(Object.hasOwn(loadDiary(diary)[1], 'reflection'), !valid);
+    }
+  }
+});
+
+test('archive: 先清理无效 link 再核验 reflection', () => {
+  const diary = reflectionDiary();
+  diary[1].link = { type: 'followup', id: 'missing', digest: '0'.repeat(64) };
+  const loaded = loadDiary(diary);
+  assert.equal(Object.hasOwn(loaded[1], 'link'), false);
+  assert.deepEqual(loaded[1].reflection, diary[1].reflection);
+});
+
+test('archive: 最新有效 cue 撤销同场景旧判断，不因没有新判断或判断无效而回退', () => {
+  for (const variant of ['没有判断', '无效判断', '有效判断', '带关联', '同一会话']) {
+    const diary = reflectionDiary();
+    const newest = { ...structuredClone(diary[1]), id: 'radio-latest', date: '2026-03-10', created_at: NOW + 2 * 86400000, session: 'synthetic-latest', text: diary[1].text + '今天又听了一遍。' };
+    if (variant === '没有判断') delete newest.reflection;
+    if (variant === '有效判断') {
+      newest.reflection.digest = entryRef(newest).digest;
+      newest.reflection.source = entryRef(diary[1]);
+    }
+    if (variant === '带关联') newest.link = { type: 'followup', ...entryRef(diary[0]) };
+    if (variant === '同一会话') newest.session = diary[0].session;
+    const cleaned = cleanReflections([...diary, newest]);
+    assert.equal(Object.hasOwn(cleaned[1], 'reflection'), false, variant);
+    assert.equal(Object.hasOwn(cleaned[2], 'reflection'), variant === '有效判断', variant);
+    assert.equal(Object.hasOwn(cleanReflections(cleaned.slice(0, 2))[1], 'reflection'), false, '删除最新条目也不恢复已撤销判断');
+  }
+});
+
+test('archive: 最新 cue 按时间选取，忽略不合法 cue 和旧 note，时间冲突不任取一条', () => {
+  const diary = reflectionDiary();
+  const later = { ...structuredClone(diary[1]), id: 'later', created_at: diary[1].created_at + 1 };
+  for (const extra of [{ ...later, kind: 'note' }, { ...later, cue: { scene: '未出现的场景', quote: '未出现的原话' } }]) {
+    assert.deepEqual(cleanReflections([extra, ...diary])[2].reflection, diary[1].reflection);
+  }
+  const tied = { ...later, created_at: diary[1].created_at };
+  assert.equal(Object.hasOwn(cleanReflections([...diary, tied])[1], 'reflection'), false);
+  assert.equal(Object.hasOwn(cleanReflections([tied, ...diary])[2], 'reflection'), false);
+  assert.equal(Object.hasOwn(cleanReflections([later, ...diary])[2], 'reflection'), false);
+});
+
+test('archive: 同场景只能引用紧邻前一条有效 cue，不能跳过中间不同说法或不合格经历', () => {
+  for (const variant of ['不同原话', '相同原话', '会话为空', '相同会话', '相同日期', '带关联']) {
+    const diary = reflectionDiary();
+    const middle = { ...structuredClone(diary[0]), id: 'radio-middle', session: 'synthetic-middle', created_at: NOW + 43200000 };
+    if (variant === '不同原话') middle.cue.quote = '记下第一次试修';
+    if (variant === '会话为空') middle.session = '';
+    if (variant === '相同会话') middle.session = diary[1].session;
+    if (variant === '相同日期') middle.date = diary[1].date;
+    if (variant === '带关联') middle.link = { type: 'followup', ...entryRef(diary[0]) };
+    const withMiddle = [diary[1], middle, diary[0]];
+    assert.equal(Object.hasOwn(cleanReflections(withMiddle)[0], 'reflection'), false, variant);
+    assert.equal(Object.hasOwn(loadDiary(withMiddle).find(entry => entry.id === diary[1].id), 'reflection'), false, variant);
+  }
+  const diary = reflectionDiary();
+  const middle = { ...structuredClone(diary[0]), id: 'radio-middle', session: 'synthetic-middle', created_at: NOW + 43200000 };
+  diary[1].reflection.source = entryRef(middle);
+  assert.deepEqual(cleanReflections([diary[1], middle, diary[0]])[0].reflection, diary[1].reflection);
+  middle.created_at = diary[0].created_at;
+  assert.equal(Object.hasOwn(cleanReflections([diary[1], middle, diary[0]])[0], 'reflection'), false, '紧邻来源时间冲突');
+});
+
+test('archive: cue/reflection 文件与封包往返，格式仍为 v1，墓碑删除来源使判断失效', () => {
+  const archive = archiveWithDiary(reflectionDiary());
+  const before = structuredClone(archive);
+  const fromFiles = archiveFromFiles(archiveToFiles(archive).map(file => ({ name: file.name, text: () => file.data })), { now: NOW });
+  const fromPack = unpackArchive(packArchive(archive), { now: NOW });
+  for (const result of [fromFiles, fromPack]) {
+    assert.deepEqual(result.warnings, []);
+    assert.equal(result.archive.manifest.schema_version, 1);
+    assert.deepEqual(result.archive.diary, archive.diary);
+  }
+  assert.deepEqual(archive, before);
+  archive.manifest.deleted_ids.push(archive.diary[0].id);
+  const loaded = unpackArchive(packArchive(archive), { now: NOW }).archive;
+  assert.equal(loaded.diary.length, 1);
+  assert.equal(Object.hasOwn(loaded.diary[0], 'reflection'), false);
+});
+
+test('archive: 合并保留有效判断且不改输入，双方同号异文令引用任一端失效', () => {
+  for (const conflict of [null, 0, 1]) {
+    const base = archiveWithDiary(reflectionDiary());
+    const incoming = structuredClone(base);
+    if (conflict !== null) incoming.diary[conflict].text += '同号异文';
+    const before = structuredClone([base, incoming]);
+    const merged = mergeArchives(base, incoming);
+    assert.equal(Object.hasOwn(merged.diary[1], 'reflection'), conflict === null);
+    assert.deepEqual([base, incoming], before);
+    if (conflict === null) assert.deepEqual(merged.diary[1].reflection, base.diary[1].reflection);
+  }
+});
+
+test('archive: 合并新 cue 撤销旧判断，跨档案有效反向 link 也会撤销', () => {
+  for (const variant of ['新 cue', '反向 link']) {
+    const base = archiveWithDiary(reflectionDiary());
+    const incoming = structuredClone(base);
+    const current = base.diary[1];
+    incoming.diary.push(normalizeDiaryEntry({
+      id: 'new', date: '2026-03-10', created_at: current.created_at + 86400000,
+      text: current.text + '合成的新进展。', session: 'synthetic-new',
+      ...(variant === '新 cue' ? { cue: current.cue } : { link: { type: 'followup', ...entryRef(current) } }),
+    }));
+    assert.equal(Object.hasOwn(mergeArchives(base, incoming).diary[1], 'reflection'), false, variant);
+  }
+});
+
+test('archive: 三路合并删除任一来源后不保留判断，也不重新接上悬空的判断', () => {
+  for (const deletion of ['memory', 'disk', 'tombstone']) {
+    const base = archiveWithDiary(reflectionDiary());
+    const incoming = structuredClone(base);
+    const sourceId = base.diary[0].id;
+    if (deletion === 'memory' || deletion === 'tombstone') base.diary.shift();
+    if (deletion === 'disk') incoming.diary.shift();
+    if (deletion === 'tombstone') base.manifest.deleted_ids.push(sourceId);
+    const merged = mergeArchives(base, incoming, { baselineIds: deletion === 'tombstone' ? ['radio-again'] : [sourceId, 'radio-again'] });
+    assert.equal(merged.diary.length, 1, deletion);
+    assert.equal(Object.hasOwn(merged.diary[0], 'reflection'), false, deletion);
+  }
+  const base = archiveWithDiary(reflectionDiary());
+  const source = base.diary.shift();
+  const incoming = archiveWithDiary([source]);
+  assert.equal(Object.hasOwn(mergeArchives(base, incoming).diary[1], 'reflection'), false);
 });

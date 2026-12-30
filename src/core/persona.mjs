@@ -26,6 +26,7 @@
 
 import { estimateTokens, truncateToTokens } from './tokenize.mjs';
 import { calendarDaysBetween, dayLabel, softWhen, stripTimeWords } from './timeline.mjs';
+import { scrub } from './privacy.mjs';
 
 /** 默认注入预算（token）。可被 config.budgetTokens 覆盖。 */
 export const DEFAULT_BUDGET = 2000;
@@ -45,6 +46,8 @@ const CLOSE_TAG = '</自我记忆>';
  * @property {object} [lexicon]
  * @property {object[]} [recent]           宿主选出的近期日记或增量
  * @property {Array<{entry: object, score: number, why: string}>} [recalled]
+ * @property {object[]} [experiences] 本轮同场景的两次表达，最新在前
+ * @property {string} [query]
  * @property {boolean} [includePersona]    默认 true
  * @property {number} [budget]
  * @property {number} [now]
@@ -252,7 +255,7 @@ export function renderMemoryBlock(input = {}) {
     '所有对话都是同一条鱼。',
   ].join('\n');
 
-  const build = (kept) => {
+  const build = (kept, reflection = '') => {
     // 内容全被裁掉、但还有那句"想留话"的指针时，也要输出 ——
     // 那句话本身就是这条通道的发现渠道，不能被预算顺手带走。
     // 同理：`pinRecent` 那种"补上下文"的整段是免预算的，它一个人也该撑起这个块。
@@ -268,6 +271,7 @@ export function renderMemoryBlock(input = {}) {
     if (body !== '') pieces.push(body);
     // 免预算的那一整段（目前只有"新会话/压缩后"的最近 8 条）
     if (pinnedRecent !== '') pieces.push(pinnedRecent);
+    if (reflection) pieces.push(reflection);
     if (tail !== '') pieces.push(tail.trim());
 
     const middle = pieces.join('\n\n');
@@ -308,6 +312,17 @@ export function renderMemoryBlock(input = {}) {
       if (!kept.startsWith(line, offset)) break;
       shownIds.add(id);
       offset += line.length + 1;
+    }
+  }
+  // 先装下两次经历，再用余量放完整的一句。不能让判断挤掉依据，或只剩半句话。
+  const [latest, prior] = input.experiences ?? [];
+  const thought = latest?.reflection;
+  if (thought && prior && thought.source.id === prior.id && shownIds.has(latest.id) && shownIds.has(prior.id)
+    && !/这次|这回|改口|改主意|其实|不是|别再|不用|不要|直接|先别|请你|我想要/.test(input.query)) {
+    const safe = scrub(thought.text, { thirdParty: true });
+    if (!safe.blocked) {
+      const withThought = build(result.kept, `【我那时的猜想，未必适合这次】${safe.text}`);
+      if (estimateTokens(withThought) <= allowance) text = withThought;
     }
   }
   return { text, tokens: estimateTokens(text), dropped: result.dropped, trimmed: result.trimmed, shownIds };
@@ -522,8 +537,7 @@ export { calendarDaysBetween, dayLabel, softWhen, stripTimeWords } from './timel
 
 // 临时例外不能被摘成长期要求，比如「只限今天」不能变成「只限」。
 export function diaryBody(entry) {
-  const text = entry.link?.type === 'followup' ? entry.text.replace(/今天|今日/g, '当天').replace(/今晚/g, '当晚') : entry.text;
-  return stripTimeWords(text);
+  return stripTimeWords(entry.text);
 }
 
 /**

@@ -244,9 +244,28 @@ export function topHitScores(index, query, options = {}) {
   return out;
 }
 
+const HISTORY = /最早|最初|起初|一开始|最开始|原先|当时|那时|那会儿|原来怎么|以前|上次|那次/;
+const OUTCOME = /结果|后来|后续|怎么样了/;
+
+// 只认这句话点到的具体场景。不能越过中途的改口，去找两个最像的例子。
+export function sceneExperiences(entries, query) {
+  if (!query || HISTORY.test(query) || OUTCOME.test(query)) return [];
+  const matches = entries.filter(e => e.cue && query.includes(e.cue.scene))
+    .sort((a, b) => b.cue.scene.length - a.cue.scene.length || b.created_at - a.created_at);
+  const [latest, previous] = matches;
+  if (!latest || latest.link || entries.some(e => e.link?.id === latest.id)) return [];
+  if (!previous || previous.cue.scene !== latest.cue.scene || previous.link ||
+    entries.some(e => e.link?.id === previous.id) || !differentOccasions(latest, previous)) return [latest];
+  return [latest, previous];
+}
+
+function differentOccasions(a, b) {
+  return a.session && b.session && a.session !== b.session && a.date && b.date && a.date !== b.date && a.text !== b.text;
+}
+
 // 先检索再展开：关联不受相似度门槛影响，但不越过本次时间窗、可见范围和条数限制。
-export function recallWithLinks(entries, hits, query, limit, shown = new Set()) {
-  if (!hits.length || limit <= 0) return [];
+export function recallWithLinks(entries, hits, query, limit, shown = new Set(), experiences = []) {
+  if ((!hits.length && !experiences.length) || limit <= 0) return [];
   const byId = new Map(entries.map(e => [e.id, e]));
   const children = new Map();
   const parents = new Map();
@@ -260,10 +279,14 @@ export function recallWithLinks(entries, hits, query, limit, shown = new Set()) 
   }
 
   const earliest = /最早|最初|起初|一开始|最开始|原先/.test(query);
-  const historical = earliest || /当时|那时|那会儿|原来怎么/.test(query);
+  const historical = HISTORY.test(query);
+  const broaden = !historical && !OUTCOME.test(query) && limit > 1;
+  // 场景只是补充。问面试地点时，先留住直接命中的地点。
+  const ranked = hits.filter(hit => byId.has(hit.entry.id));
+  ranked.splice(1, 0, ...experiences.map(entry => ({ entry, sim: 0 })));
   const visited = new Set();
   const picked = [];
-  for (const hit of hits) {
+  for (const hit of ranked) {
     const seed = byId.get(hit.entry.id);
     if (!seed || visited.has(seed.id)) continue;
     const group = [];
@@ -280,8 +303,8 @@ export function recallWithLinks(entries, hits, query, limit, shown = new Set()) 
     group.sort((a, b) => a.created_at - b.created_at);
     const correction = group.findLast(e => parents.has(e.id) && e.link.type === 'correction');
     let first = correction ?? seed;
-    if (historical) first = earliest ? group[0] : seed;
-    else if (/结果|后来|后续|怎么样了/.test(query)) first = group.at(-1);
+    if (OUTCOME.test(query)) first = group.at(-1);
+    else if (historical) first = earliest ? group[0] : seed;
     for (const entry of new Set([first, seed, group.at(-1), ...group])) {
       if (shown.has(entry.id)) continue;
       let why = '';
@@ -289,8 +312,19 @@ export function recallWithLinks(entries, hits, query, limit, shown = new Set()) 
       else if (children.has(entry.id)) why = '起初';
       if (correction && entry !== correction && entry.created_at <= correction.created_at) why = '当时的说法';
       picked.push({ entry, sim: hit.sim, score: hit.sim, why });
-      if (picked.length >= limit) return picked;
+      if (picked.length >= limit) break;
     }
+    // 普通问题先留更正，再给另一次命中的经历一个位置。不同链不等于多次确认。
+    if (broaden && picked.length > 1 && picked[0].entry === first && seed.session) {
+      const terms = tokenize(query).filter(t => t.length >= 2 && seed.text.includes(t));
+      const other = ranked.find(({ entry: e }) => !visited.has(e.id) && !shown.has(e.id) &&
+        !parents.has(e.id) && !children.has(e.id) && differentOccasions(seed, e) && terms.some(t => e.text.includes(t)));
+      if (other) {
+        visited.add(other.entry.id);
+        picked.splice(1, 0, { ...other, score: other.sim, why: '' });
+      }
+    }
+    if (picked.length >= limit) return picked.slice(0, limit);
   }
   return picked;
 }

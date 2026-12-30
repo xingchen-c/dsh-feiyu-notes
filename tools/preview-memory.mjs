@@ -18,7 +18,7 @@ import path from 'node:path';
 import os from 'node:os';
 
 import { archiveFromFiles, DIARY_DIR } from '../src/core/archive.mjs';
-import { buildIndex, parseTimeHint, topHitScores, recallWithLinks } from '../src/core/recall.mjs';
+import { buildIndex, parseTimeHint, topHitScores, recallWithLinks, sceneExperiences, queryHasSubstance, looksLikeWork } from '../src/core/recall.mjs';
 import { renderMemoryBlock } from '../src/core/persona.mjs';
 import { resolveConfig } from '../src/core/config.mjs';
 import { selectHandNotes, HANDNOTE_FILE } from '../src/core/handnote.mjs';
@@ -80,13 +80,15 @@ const recallPool = events.filter((e) => e.text?.trim() &&
   (!hint || (e.created_at >= hint.from && e.created_at <= hint.to)));
 
 const chosen = [];
-if (recallLimit > 0 && query !== '') {
+let experiences = [];
+if (recallLimit > 0 && queryHasSubstance(query) && !looksLikeWork(query)) {
+  experiences = sceneExperiences(recallPool, query);
   const poolById = new Map(recallPool.filter(e => !recentIds.has(e.id)).map((e) => [e.id, e]));
   const hits = topHitScores(index, query, {
-    allowedIds: new Set(poolById.keys()), limit: recallLimit, ratio: config.recallScoreRatio,
+    allowedIds: new Set(poolById.keys()), limit: Math.max(6, recallLimit), ratio: config.recallScoreRatio,
   });
   const ranked = Array.from(hits, ([id, sim]) => ({ entry: poolById.get(id), sim }));
-  chosen.push(...recallWithLinks(recallPool, ranked, query, recallLimit, recentIds));
+  chosen.push(...recallWithLinks(recallPool, ranked, query, recallLimit, recentIds, experiences));
 }
 
 // 手记 —— 也读进来，否则预览出来的东西跟线上注入不是一回事
@@ -100,6 +102,8 @@ const rendered = renderMemoryBlock({
   lexicon: archive.lexicon,
   recent,
   recalled: chosen,
+  experiences,
+  query,
   recalledMax: recallLimit,
   handNotes,
   handNoteHint: '日记只说明当时的事，以后来的明确更正和眼前的话为准。手上的记忆里真没有，才用 feiyu_recall 去翻。那是最后一招。',

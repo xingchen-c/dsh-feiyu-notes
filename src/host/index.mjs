@@ -29,6 +29,7 @@ import {
   packArchive,
   unpackArchive,
   mergeArchives,
+  cleanReflections,
   ensurePersonaStructure,
   DIARY_DIR,
   PERSONA_FILE,
@@ -37,7 +38,7 @@ import {
 // 原来的 evaluateGate 那套关键词闸门拆了（见 turn-stopping 里的注释）。
 // SUPPRESS_RE 留着 —— "别记"是用户的控制，不是启发式。
 import { SUPPRESS_RE } from '../core/gate.mjs';
-import { buildIndex, searchScores, topHitScores, recallWithLinks, selectRecallPool, queryHasSubstance, looksLikeWork, parseTimeHint, DEFAULT_RECALL_OPTIONS } from '../core/recall.mjs';
+import { buildIndex, searchScores, topHitScores, recallWithLinks, sceneExperiences, selectRecallPool, queryHasSubstance, looksLikeWork, parseTimeHint, DEFAULT_RECALL_OPTIONS } from '../core/recall.mjs';
 import { overlap } from '../core/keywords.mjs';
 import { scrub } from '../core/privacy.mjs';
 import { diaryBody, renderMemoryBlock, DEFAULT_BUDGET } from '../core/persona.mjs';
@@ -1092,6 +1093,7 @@ export function apply(ctx, rawConfig) {
       /** @type {Array<{entry: object, score: number, sim: number, why: string}>} */
       const chosen = [];
       const recentHits = [];
+      let experiences = [];
 
       // ── 她刚翻到的，排最前面 ──
       //
@@ -1113,11 +1115,12 @@ export function apply(ctx, rawConfig) {
         const shown = new Set(chosen.map(c => c.entry.id));
         if (pinnedOnce) for (const id of recentIds) shown.add(id);
         const candidates = recallCandidates(events, query);
+        experiences = sceneExperiences(candidates, query);
         const poolById = new Map(candidates.filter(e => !recentIds.has(e.id) && !shown.has(e.id)).map(e => [e.id, e]));
         // 只留跟第一名接近的（相对门槛），否则会捞进一堆只撞上一个常用词的噪音。
         const hits = topHitScores(index, query, {
           allowedIds: new Set(poolById.keys()),
-          limit: recallLimit - chosen.length,
+          limit: Math.max(6, recallLimit - chosen.length),
           ratio: config.recallScoreRatio,
         });
         const ranked = Array.from(hits, ([id, sim]) => ({ entry: poolById.get(id), sim }));
@@ -1131,7 +1134,7 @@ export function apply(ctx, rawConfig) {
             if (entry.link) ranked.push({ entry, sim });
           }
         }
-        chosen.push(...recallWithLinks(candidates, ranked, query, recallLimit - chosen.length, shown));
+        chosen.push(...recallWithLinks(candidates, ranked, query, recallLimit - chosen.length, shown, experiences));
       }
 
       // 手记是**只读**的，所以每轮都重新读一遍 —— 别的肥鱼或用户刚写进去的
@@ -1150,6 +1153,8 @@ export function apply(ctx, rawConfig) {
         lexicon: archive.lexicon,
         recent,
         recalled: chosen,
+        experiences,
+        query,
         handNotes,
         // 首轮和压缩后重放完整窗口，普通轮增量计入预算。
         pinRecent: pinnedOnce,
@@ -1174,7 +1179,7 @@ export function apply(ctx, rawConfig) {
         else if (s.lastShownTurn.has(e.id)) shown.set(e.id, s.lastShownTurn.get(e.id));
       }
       s.lastShownTurn = shown;
-      s.visibleDiary = [...chosen.map(c => c.entry), ...recentHits].filter(displayed);
+      s.visibleDiary = [...experiences, ...chosen.map(c => c.entry), ...recentHits].filter(displayed);
       // 重灌只用一次：这一轮灌过，下一轮就回到"不灌"。
       // 不在这里清的话，压缩一次会永远灌下去 —— 那又变回"每轮常驻"了。
       if (pinnedOnce) s.needsRecentReplay = false;
@@ -1616,12 +1621,20 @@ export function apply(ctx, rawConfig) {
       }
     }
     const offset = extendTarget ? 1 : 0;
+    const reflectionTargets = [];
+    const [prior] = sceneExperiences(archive.diary, said);
     const built = buildConsolidationInput({
       transcript,
       relationship: { nickname: cleanForModel(archive.relationship.nickname) },
       recentDiary: references.slice(offset).map((e, i) => {
+        const number = i + offset + 1;
+        if (e.id === prior?.id && e.session !== sessionId && job.visibleDiary.includes(e) &&
+          calendarDaysBetween(e.created_at, Date.now()) > 0) {
+          reflectionTargets.push(number);
+          return `[${number}] 【另一次表达】${cleanForModel(prior.cue.scene)}：「${cleanForModel(prior.cue.quote)}」`;
+        }
         const excerpt = e.session === sessionId ? e.summary || e.text : diaryBody(e).slice(0, 80);
-        return `[${i + offset + 1}] ${cleanForModel(excerpt).replace(/\s+/g, ' ')}`;
+        return `[${number}] ${cleanForModel(excerpt).replace(/\s+/g, ' ')}`;
       }).join('\n'),
       extend: extendTarget && { text: cleanForModel(extendTarget.text) },
     });
@@ -1691,6 +1704,7 @@ export function apply(ctx, rawConfig) {
         sessionDiaryCount: s.diaryCount,
         sessionTurn: turn,
         references: verified,
+        reflectionTargets,
         extendId: extendTarget && verified[0] ? extendTarget.id : undefined,
       }, {
         minSalience: config.minSalience,
@@ -1779,11 +1793,11 @@ export function apply(ctx, rawConfig) {
       ...source,
       manifest: { ...source.manifest, deleted_ids: [...tombstones] },
       relationship,
-      diary: source.diary.filter(e => e.id !== id).map(e => {
+      diary: cleanReflections(source.diary.filter(e => e.id !== id).map(e => {
         if (e.link?.id !== id) return e;
         const { link, ...entry } = e;
         return entry;
-      }),
+      })),
     };
   }
 

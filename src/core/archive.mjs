@@ -38,6 +38,8 @@ export const LEARNED_HEADING = '## 我后来想明白的';
  * @property {number} created_at
  * @property {string[]} [keywords]
  * @property {{type: 'correction'|'followup', id: string, digest: string}} [link]
+ * @property {{scene: string, quote: string}} [cue]
+ * @property {{text: string, source: {id: string, digest: string}, digest: string}} [reflection]
  */
 
 /**
@@ -305,6 +307,8 @@ export function normalizeDiaryEntry(raw) {
   // 不需要 schema 版本迁移。
   const KINDS = new Set(['failure', 'win', 'chat', 'disclosure', 'grievance', 'note']);
   const link = normalizeSource(raw.link);
+  const cue = normalizeCue(raw);
+  const reflection = raw.kind !== 'note' ? normalizeReflection(raw.reflection) : undefined;
   return {
     id: String(raw.id),
     date: typeof raw.date === 'string' ? raw.date : new Date(Number(raw.created_at) || Date.now()).toISOString().slice(0, 10),
@@ -312,6 +316,8 @@ export function normalizeDiaryEntry(raw) {
     ...(typeof raw.summary === 'string' ? { summary: raw.summary.trim().slice(0, 80) } : {}),
     ...(link && ['correction', 'followup'].includes(raw.link.type)
       ? { link: { type: raw.link.type, ...link } } : {}),
+    ...(cue ? { cue } : {}),
+    ...(reflection ? { reflection } : {}),
     tags: Array.isArray(raw.tags) ? raw.tags.filter((t) => typeof t === 'string').slice(0, 8) : [],
     kind: KINDS.has(raw.kind) ? raw.kind : 'chat',
     salience: clamp01(raw.salience, 0.5),
@@ -344,13 +350,93 @@ function normalizeSource(raw) {
     ? { id: raw.id, digest: raw.digest } : undefined;
 }
 
+function singleLine(raw, min, max) {
+  if (typeof raw !== 'string' || /[\u0000-\u001f\u007f\u2028\u2029<>\[\]【】`#]/.test(raw)) return undefined;
+  const text = raw.trim();
+  const length = [...text].length;
+  return length >= min && length <= max ? text : undefined;
+}
+
+function normalizeCue(entry) {
+  if (entry.kind === 'note' || typeof entry.text !== 'string') return undefined;
+  const scene = singleLine(entry.cue?.scene, 2, 16);
+  const quote = singleLine(entry.cue?.quote, 4, 60);
+  return scene && quote && entry.text.includes(scene) && entry.text.includes(quote)
+    ? { scene, quote } : undefined;
+}
+
+function normalizeReflection(raw) {
+  const text = singleLine(raw?.text, 1, 100);
+  const source = normalizeSource(raw?.source);
+  return text && source && typeof raw.digest === 'string' && /^[a-f0-9]{64}$/.test(raw.digest)
+    ? { text, source, digest: raw.digest } : undefined;
+}
+
+/** 只保留最新场景两次独立经历间仍然成立的判断，不补写历史字段。 */
+export function cleanReflections(diary) {
+  const targets = new Map();
+  const cues = new Map();
+  const scenes = new Map();
+  const latest = new Map();
+  const linked = new Set();
+  for (const entry of diary) {
+    if (!targets.has(entry.id)) targets.set(entry.id, entry);
+    else if (targets.get(entry.id)?.text !== entry.text) targets.set(entry.id, null);
+    const cue = normalizeCue(entry);
+    if (cue) {
+      cues.set(entry, cue);
+      const entries = scenes.get(cue.scene) ?? new Map();
+      entries.set(entry.id, entry);
+      scenes.set(cue.scene, entries);
+    }
+  }
+  for (const [scene, entries] of scenes) {
+    const ordered = [...entries.values()].sort((a, b) => b.created_at - a.created_at);
+    latest.set(scene, {
+      entry: ordered[0], source: ordered[1],
+      tied: ordered[1] && (ordered[0].created_at === ordered[1].created_at
+        || ordered[1].created_at === ordered[2]?.created_at),
+    });
+  }
+  for (const entry of diary) {
+    const target = targets.get(entry.link?.id);
+    if (['correction', 'followup'].includes(entry.link?.type)
+      && entry.id !== target?.id && validSource(entry.link, target)
+      && target.created_at <= entry.created_at) linked.add(target.id);
+  }
+  return diary.map((entry) => {
+    if (!Object.hasOwn(entry, 'reflection')) return entry;
+    const reflection = normalizeReflection(entry.reflection);
+    const source = targets.get(reflection?.source.id);
+    const cue = cues.get(entry);
+    const sourceCue = cues.get(source);
+    const newest = cue && latest.get(cue.scene);
+    if (reflection && targets.get(entry.id) && cue && sourceCue && cue.scene === sourceCue.scene
+      && cue.quote === sourceCue.quote && newest.source?.id === source.id
+      && newest.entry.id === entry.id && !newest.tied && source.id !== entry.id
+      && typeof entry.session === 'string' && entry.session.trim() !== ''
+      && typeof source.session === 'string' && source.session.trim() !== ''
+      && source.session.trim() !== entry.session.trim() && source.date !== entry.date
+      && typeof source.date === 'string' && typeof entry.date === 'string'
+      && source.date < entry.date && source.created_at < entry.created_at
+      && source.text !== entry.text && !source.link && !entry.link
+      && !linked.has(source.id) && !linked.has(entry.id)
+      && validSource(reflection.source, source)
+      && validSource({ id: entry.id, digest: reflection.digest }, entry)) {
+      return { ...entry, reflection };
+    }
+    const { reflection: discarded, ...rest } = entry;
+    return rest;
+  });
+}
+
 function cleanReferences(diary, relationship) {
   const targets = new Map();
   for (const entry of diary) {
     if (!targets.has(entry.id)) targets.set(entry.id, entry);
     else if (targets.get(entry.id)?.text !== entry.text) targets.set(entry.id, null);
   }
-  const cleanedDiary = diary.map((entry) => {
+  const cleanedDiary = cleanReflections(diary.map((entry) => {
     if (!Object.hasOwn(entry, 'link')) return entry;
     const target = targets.get(entry.link?.id);
     if (['correction', 'followup'].includes(entry.link?.type)
@@ -358,7 +444,7 @@ function cleanReferences(diary, relationship) {
       && target.created_at <= entry.created_at) return entry;
     const { link, ...rest } = entry;
     return rest;
-  });
+  }));
   if (Object.hasOwn(relationship, 'nickname_source')
     && (!relationship.nickname || !validSource(relationship.nickname_source, targets.get(relationship.nickname_source?.id)))) {
     const { nickname_source, ...rest } = relationship;
@@ -562,6 +648,12 @@ export function mergeArchives(base, incoming, options = {}) {
 
   const memoryIds = new Set(base.diary.map((e) => e.id));
   const diskIds = new Set(incoming.diary.map((e) => e.id));
+  const bodies = new Map();
+  const reflectionConflicts = new Set();
+  for (const entry of [...base.diary, ...incoming.diary]) {
+    if (bodies.has(entry.id) && bodies.get(entry.id) !== entry.text) reflectionConflicts.add(entry.id);
+    bodies.set(entry.id, entry.text);
+  }
 
   if (baseline === null && Array.isArray(options.warnings)) {
     const byId = new Map(base.diary.map((entry) => [entry.id, entry]));
@@ -628,7 +720,14 @@ export function mergeArchives(base, incoming, options = {}) {
 
   // 先选整对，再校验；本地来源失效时不能回退到远端旧称呼。
   const nicknameOwner = base.relationship.nickname ? local.relationship : remote.relationship;
-  const cleaned = cleanReferences(merged, {
+  const cleaned = cleanReferences(merged.map((entry) => {
+    if (Object.hasOwn(entry, 'reflection')
+      && (reflectionConflicts.has(entry.id) || reflectionConflicts.has(entry.reflection?.source?.id))) {
+      const { reflection, ...rest } = entry;
+      return rest;
+    }
+    return entry;
+  }), {
     familiarity: Math.max(base.relationship.familiarity, incoming.relationship.familiarity),
     nickname: nicknameOwner.nickname,
     ...(nicknameOwner.nickname_source ? { nickname_source: nicknameOwner.nickname_source } : {}),
