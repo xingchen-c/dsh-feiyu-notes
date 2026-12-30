@@ -88,7 +88,7 @@ const item = input({
 }, ['kind', 'ids', 'text']);
 
 const tools = [
-  ['feiyu_revisit', '回望手记', '只在真人首行「回望手记」或鲸时空闲提示时可选。先「读」，真人轮可指定 group，再按 choices 或 retained 的 key 读原文。按 next 核对来源，查找用 query；留下、修正、放下都需 text 和日记 ids，后两者带 key。只留我自己的理解，不是任务，允许空手而回。',
+  ['feiyu_revisit', '回望手记', '只在真人首行「回望手记」或非真人唤醒时收到回望提示后可选。先「读」，真人轮可指定 group，再按 choices 或 retained 的 key 读原文。按 next 核对来源，查找用 query；留下、修正、放下都需 text 和日记 ids，后两者带 key。只留我自己的理解，不是任务，允许空手而回。',
     input({ action: { type: 'string', enum: ['读', '查找', '留下', '修正', '放下'] },
       key: { type: 'string' }, group: { type: 'integer', minimum: 0 }, query: { type: 'string', maxLength: 40 },
       ids: item.properties.ids, text: { type: 'string', maxLength: 140 } })],

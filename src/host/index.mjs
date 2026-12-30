@@ -1182,7 +1182,7 @@ export function apply(ctx, rawConfig) {
 
       const lookup = s.pendingRecallTurn === s.turn && !s.review ? s.thoughtQuery : '';
       const revisitHint = s.review?.idle && !s.review.anchor && due(lastVisit) && archive.diary.length
-        ? '\n空闲时想翻一小段过去，可以用 feiyu_revisit。不是任务，不必找话说，也可以直接休息。' : '';
+        ? '\n有任务先处理任务。空闲时可以用 feiyu_revisit 翻一小段过去，也可以直接休息，不必为回望专门回复。' : '';
       const rendered = renderMemoryBlock({
         persona: archive.persona,
         relationship: { ...archive.relationship, since: archive.manifest.created_at },
@@ -1291,6 +1291,29 @@ export function apply(ctx, rawConfig) {
 
   /* ── 采集：只做本地记账，零 I/O、零模型 ── */
 
+  function closeWake(s) {
+    s.wakeTurn = null;
+    if (s.review?.idle) {
+      s.review = null;
+      s.renderCache = { turn: -1, text: '' };
+    }
+  }
+
+  // DSH 在组装提示词之前领取本轮输入。只看开场这一批，不从事后写入的消息猜唤醒来源。
+  ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
+    if (!config.enabled) return;
+    const s = sessionStates.get(agent?.id);
+    if (!s) return;
+    const kind = message?.source?.kind;
+    if (kind === 'user') {
+      closeWake(s);
+    } else if (kind && turn != null && s.wakeTurn === turn && due(lastVisit)) {
+      s.wakeTurn = null;
+      s.review = { name: '回望手记', idle: true, seen: new Map() };
+      s.renderCache = { turn: -1, text: '' };
+    }
+  });
+
   ctx.on('session/event', (session, event) => {
     try {
       if (!config.enabled) return;
@@ -1299,32 +1322,20 @@ export function apply(ctx, rawConfig) {
       const s = stateOf(id);
 
       if (event?.type === 'turn/start') {
+        closeWake(s);
         s.hasUserInput = false;
-        if (s.review?.idle) s.renderCache = { turn: -1, text: '' };
         s.review = null;
-        s.canWake = true;
+        s.wakeTurn = event.data?.turn ?? null;
       }
+      if (event?.type === 'step/start') s.wakeTurn = null;
       if (event?.type === 'turn/end') {
-        s.canWake = false;
-        if (s.review?.idle) s.renderCache = { turn: -1, text: '' };
+        closeWake(s);
         s.review = null;
       }
       if (event?.type === 'user/message') {
-        // 只认新的鲸时唤醒通知。休息记录、历史重放和没有真人消息的其他回合都不是授权。
-        const source = event.data?.source;
-        if (s.canWake && source?.kind === 'schedule:whaletime' && source.form === 'notice' && source.wakeId &&
-            event.surfaceOp === 'append' && !event.sourceEventSeqs?.length && due(lastVisit)) {
-          s.canWake = false;
-          s.review = { name: '回望手记', idle: true, seen: new Map() };
-          s.renderCache = { turn: -1, text: '' };
-        }
         // 必须过滤掉注入的消息，只要真人打的字
         if (event.data?.source?.kind !== 'user') return;
-        s.canWake = false;
-        if (s.review?.idle) {
-          s.review = null;
-          s.renderCache = { turn: -1, text: '' };
-        }
+        closeWake(s);
         const text = (event.data.content ?? [])
           .filter((b) => b?.type === 'text')
           .map((b) => b.text)
@@ -1575,11 +1586,7 @@ export function apply(ctx, rawConfig) {
       if (typeof id !== 'string') return;
 
       const s = stateOf(id);
-      s.canWake = false;
-      if (s.review?.idle) {
-        s.review = null;
-        s.renderCache = { turn: -1, text: '' };
-      }
+      closeWake(s);
       if (!s.hasUserInput) return;
       s.hasUserInput = false;
       s.review = null;
@@ -1807,7 +1814,7 @@ export function apply(ctx, rawConfig) {
     for (const [id, s] of sessionStates) {
       if (matches(id)) {
         s.hasUserInput = false;
-        s.canWake = false;
+        closeWake(s);
         s.review = null;
         s.lastUserText = '';
         s.turnMessages = [];

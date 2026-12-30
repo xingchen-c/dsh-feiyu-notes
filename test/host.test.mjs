@@ -1471,20 +1471,46 @@ async function withReviewedGroup(run) {
   }, { seed });
 }
 
-function wakeForReview(h, id = 'wake', overrides = {}) {
+function wakeForReview(h, id = 'wake', source = { kind: 'schedule' }) {
   const agent = h.makeAgent(id);
   h.emit('agent/created', { agent });
-  h.emit('session/event', agent, { type: 'turn/start' });
-  h.emit('session/event', agent, { type: 'user/message', surfaceOp: 'append',
-    data: { source: { kind: 'schedule:whaletime', form: 'notice', wakeId: id }, content: [] }, ...overrides });
-  return { agent, render: () => agent.contexts[0].text(),
+  h.emit('session/event', agent, { type: 'turn/start', data: { turn: 1 } });
+  const render = () => agent.contexts[0].text();
+  const claim = (source, turn = 1) => {
+    const message = { id, source, content: [{ type: 'text', text: '本轮输入' }] };
+    h.emit('agent/inbox/claimed', { agent, message, turn });
+    return message;
+  };
+  if (source) {
+    const message = claim(source);
+    render(); // DSH 先组装提示词，再提交本步消息。
+    h.emit('session/event', agent, { type: 'step/start', data: { turn: 1, step: 1 } });
+    h.emit('session/event', agent, { type: 'user/message', surfaceOp: 'append', data: message });
+  }
+  return { agent, render, claim,
     visit: (args = {}) => h.tools.get('feiyu_revisit').execute(args, { agent }) };
 }
+
+test('回望：不同来源的非真人唤醒在首次组装前都有机会，不翻阅不消耗间隔', async () => {
+  await withReviewedGroup(async (h, read, state) => {
+    for (const source of [{ kind: 'schedule:whaletime', form: 'notice', wakeId: 'a' },
+      { kind: 'plugin:dsh-proactive', form: 'notice', summary: '提醒' }, { kind: 'schedule' }, { kind: 'another-clock' }]) {
+      const wake = wakeForReview(h, source.kind, null);
+      assert.doesNotMatch(wake.render(), /feiyu_revisit/);
+      wake.claim(source);
+      assert.match(wake.render(), /feiyu_revisit/);
+      h.emit('agent/turn-stopping', wake);
+      assert.equal((await wake.visit()).ok, false);
+    }
+    assert.deepEqual(await read(), state);
+    assert.equal(h.requests.length, 0);
+  });
+});
 
 test('回望：只在新唤醒给机会，不触发固化，跨会话和重启限频，实际重读后才能留下', async () => {
   await withReviewedGroup(async (h, read, initial, home) => {
     const wake = wakeForReview(h);
-    const other = wakeForReview(h, 'other');
+    const other = wakeForReview(h, 'other', { kind: 'another-clock' });
     assert.match(wake.render(), /feiyu_revisit/);
     assert.equal((await h.tools.get('feiyu_trace').execute({ id: 'd_book_1' }, wake)).ok, false);
     assert.equal((await wake.visit({ action: '留下', ids: ['d_book_1'], text: '没核对过。' })).ok, false);
@@ -1548,13 +1574,25 @@ test('回望：空闲读取进度写入失败不授权留下，恢复后允许�
   });
 });
 
-test('回望：非鲸时、重放、别记和结束后均未授权，真人插入立即撤销空闲权限', async () => {
+test('回望：重放、上下文注入和轮中追加不触发，真人混入或结束立即撤销', async () => {
   await withReviewedGroup(async (h, read, state) => {
-    for (const [i, override] of [{ sourceEventSeqs: [1] }, { surfaceOp: 'replace' },
-      { data: { source: { kind: 'whaletime:rest' } } }, { data: { source: { kind: 'schedule:whaletime' } } }].entries()) {
-      const wake = wakeForReview(h, `bad${i}`, override);
-      assert.doesNotMatch(wake.render(), /feiyu_revisit/);
-      assert.equal((await wake.visit()).ok, false);
+    const injected = wakeForReview(h, 'injected', null);
+    const message = { source: { kind: 'schedule:whaletime', form: 'notice', wakeId: 'old' } };
+    for (const override of [{ sourceEventSeqs: [1] }, { surfaceOp: { op: 'replace' } }, {},
+      { data: { source: { kind: 'runtime-context', form: 'snapshot' } } }]) {
+      h.emit('session/event', injected.agent, { type: 'user/message', surfaceOp: 'append', data: message, ...override });
+    }
+    injected.claim({ kind: 'schedule' }, 0);
+    injected.claim({});
+    h.emit('session/event', injected.agent, { type: 'step/start', data: { turn: 1, step: 1 } });
+    injected.claim({ kind: 'schedule' });
+    assert.doesNotMatch(injected.render(), /feiyu_revisit/);
+    assert.equal((await injected.visit()).ok, false);
+    for (const kinds of [['user', 'schedule'], ['schedule', 'user']]) {
+      const mixed = wakeForReview(h, kinds.join('-'), null);
+      for (const kind of kinds) mixed.claim({ kind });
+      assert.doesNotMatch(mixed.render(), /feiyu_revisit/);
+      assert.equal((await mixed.visit()).ok, false);
     }
     for (const event of [userEvent('别记'), userEvent('你好'), { type: 'turn/end' }]) {
       const wake = wakeForReview(h, `test-${event.type}`);

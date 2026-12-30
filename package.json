@@ -1,6 +1,6 @@
 {
   "name": "feiyu-notes",
-  "version": "4.10.0",
+  "version": "4.10.1",
   "description": "DeepSeek Harness 的第一人称日记插件：自动记录对话片段，在新会话中找回相关旧事。",
   "type": "module",
   "license": "MIT",
