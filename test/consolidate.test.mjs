@@ -511,10 +511,10 @@ test('apply: 寒暄不再是「无效信息」—— 低 salience 也能留下�
 test('本轮直接喊过的称呼可入日记，不自动改名，也不放行同名的朋友', () => {
   const a = createEmptyArchive(NOW, 'x');
   a.relationship.nickname = '小水滴';
-  const diary = { text: '他管我叫小云朵。朋友叫小云朵。', summary: '叫我小云朵。' };
+  const diary = { text: '他管我叫小云朵。朋友叫小云朵。', summary: '他管我叫小云朵。' };
   const result = applyConsolidation(a, { diary }, { now: NOW, said: '小云朵，今天在吗？' });
   assert.equal(result.archive.diary[0].text, '他管我叫小云朵。朋友叫[某人]。');
-  assert.equal(result.archive.diary[0].summary, '叫我小云朵。');
+  assert.equal(result.archive.diary[0].summary, '他管我叫小云朵。');
   assert.equal(result.archive.relationship.nickname, '小水滴');
   const other = applyConsolidation(a, { diary }, { now: NOW, said: '刚才提到小云朵。' });
   assert.doesNotMatch(other.archive.diary[0].text, /小云朵/);
@@ -1076,11 +1076,11 @@ test('普通招呼即使模型主动填 nickname，也不覆盖长期称呼和�
 test('当面招呼保护本轮简短摘要中的称呼，同名第三方仍脱敏', () => {
   const a = createEmptyArchive(NOW, 'synthetic');
   const result = applyConsolidation(a, {
-    diary: { text: '他摸摸头叫我小肥鱼。朋友叫小肥鱼。', summary: '叫小肥鱼。朋友叫小肥鱼。' },
+    diary: { text: '他摸摸头叫我小肥鱼。朋友叫小肥鱼。', summary: '叫我小肥鱼。朋友叫小肥鱼。' },
     relationship: { nickname: '小肥鱼' },
   }, { now: NOW, said: '小肥鱼，摸摸头。朋友叫小肥鱼。' });
   assert.equal(result.archive.diary[0].text, '他摸摸头叫我小肥鱼。朋友叫[某人]。');
-  assert.equal(result.archive.diary[0].summary, '叫小肥鱼。朋友叫[某人]。');
+  assert.equal(result.archive.diary[0].summary, '叫我小肥鱼。朋友叫[某人]。');
   assert.equal(result.archive.relationship.nickname, a.relationship.nickname);
   assert.equal(result.archive.relationship.nickname_source, undefined);
 });
@@ -1294,11 +1294,24 @@ test('summary: 请求里带 id 和正文，一条一段', () => {
   assert.ok(built.user.includes('d2'));
 });
 
-test('summary: 提示词要名字、要别名，不要「我」和心情', () => {
+test('summary: 保留原文叫法和叙述视角，不强制删掉「我」', () => {
   assert.ok(SUMMARY_SYSTEM.includes('怎么叫'), '要写他平时怎么叫');
   assert.ok(SUMMARY_SYSTEM.includes('叫法'), '要求写别名');
-  assert.ok(SUMMARY_SYSTEM.includes('不写"我"'), '不许写我');
+  assert.ok(SUMMARY_SYSTEM.includes('连续原文'));
+  assert.doesNotMatch(SUMMARY_SYSTEM, /不写"我"/);
   assert.ok(SUMMARY_SYSTEM.includes('别编'), '正文里没有的别编');
+});
+
+test('summary: 固化附带的索引不能把我的画改成他画的', () => {
+  const text = '他看了海报，说那些都是我画的，他很喜欢。';
+  for (const [summary, expected] of [
+    ['海报·他说自己画的·他很喜欢', '海报·他很喜欢'],
+    ['他画的', ''],
+    ['海报·都是我画的·他很喜欢', '海报·都是我画的·他很喜欢'],
+  ]) {
+    const result = applyConsolidation(createEmptyArchive(NOW), { diary: { text, summary } }, { now: NOW });
+    assert.equal(result.archive.diary[0].summary, expected);
+  }
 });
 
 test('summary: 解析 —— 坏的一条丢掉，不连坐', () => {

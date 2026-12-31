@@ -58,6 +58,7 @@ import {
   decayArchive,
   DEFAULT_CONSOLIDATION,
   buildSummaryInput,
+  groundedSummary,
   parseSummaryOutcome,
   applySummaries,
 } from '../core/consolidate.mjs';
@@ -685,7 +686,7 @@ export function apply(ctx, rawConfig) {
               map.delete(id);
               reason = 'source_changed';
             } else {
-              const summary = cleanForModel(map.get(id)).trim();
+              const summary = groundedSummary(cleanForModel(source.text), cleanForModel(map.get(id)));
               if (summary) map.set(id, summary);
               else {
                 map.delete(id);

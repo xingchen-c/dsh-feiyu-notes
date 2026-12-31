@@ -110,10 +110,9 @@ function makeHarness(reply = GOOD_REPLY) {
       if (isSummary) {
         summaryCalls += 1;
         const body = opts?.messages?.[0]?.content?.[0]?.text ?? '';
-        // 请求里每条是「id\n正文」，把 id 捞出来照原样回一句总结
-        const ids = [...String(body).matchAll(/^(d_[0-9A-Za-z_]+)$/gm)].map((m) => m[1]);
+        const entries = [...String(body).matchAll(/^(d_[0-9A-Za-z_]+)\n([^\n]+)/gm)];
         const payload = JSON.stringify({
-          items: ids.map((id) => ({ id, summary: `索引-${id}` })),
+          items: entries.map(([, id, text]) => ({ id, summary: text.slice(0, 12) })),
         });
         return (async function* gen() {
           yield { type: 'text-delta', index: 0, text: payload };
@@ -579,7 +578,7 @@ test('host: 用户说"别记"就一次模型都不调', async () => {
 test('host: 当面叫我的昵称不变成某人，签名、第三方和臆造的昵称不覆盖它', async () => {
   await withHome(async home => {
     const h = makeHarness(JSON.stringify({
-      diary: { text: '他摸摸头叫我小肥鱼。朋友叫张三。', summary: '叫小肥鱼。朋友叫张三。' },
+      diary: { text: '他摸摸头叫我小肥鱼。朋友叫张三。', summary: '叫我小肥鱼。朋友叫张三。' },
       relationship: { nickname: '小肥鱼' },
     }));
     apply(h.ctx, { dataDir: dataDirFor(home) });
@@ -595,7 +594,7 @@ test('host: 当面叫我的昵称不变成某人，签名、第三方和臆造�
     const first = await say('小肥鱼，摸摸头。朋友叫张三。', 1);
     assert.equal(first.relationship.nickname, '');
     assert.equal(first.diary[0].text, '他摸摸头叫我小肥鱼。朋友叫[某人]。');
-    assert.equal(first.diary[0].summary, '叫小肥鱼。朋友叫[某人]。');
+    assert.equal(first.diary[0].summary, '叫我小肥鱼。朋友叫[某人]。');
     assert.doesNotMatch(agent.contexts[0].text(), /用户管我叫/);
     h.setReply(JSON.stringify({ diary: { append: '他又摸摸头叫小肥鱼。' }, relationship: { nickname: '小肥鱼' } }));
     const next = await say('我叫张三。以后还叫你小肥鱼。', 2);
@@ -768,8 +767,8 @@ test('host: 固化划清本轮边界，其他会话的日记不混进来，同�
       h.emit('agent/turn-stopping', { agent });
       await svc.snapshot();
     }
-    await turn('other', 1, ['隔壁对话'], { text: '隔壁正文', summary: '隔壁摘要' });
-    await turn('here', 1, ['昨天的事'], { text: '本地旧正文', summary: '本地旧摘要' });
+    await turn('other', 1, ['隔壁对话'], { text: '隔壁正文含隔壁摘要', summary: '隔壁摘要' });
+    await turn('here', 1, ['昨天的事'], { text: '本地旧正文含本地旧摘要', summary: '本地旧摘要' });
     await turn('here', 2, ['补上半句', '还有半句'], { text: '本轮的事', summary: '本轮' });
     const sent = h.getLastRequest().messages[0].content[0].text;
     assert.match(sent, /本地旧摘要[\s\S]*昨天的事[\s\S]*【本轮】\n他：补上半句\n\n他：还有半句/);
@@ -2662,8 +2661,8 @@ test('host: 四类模型任务统计实际用量和耗时，日志不留输入�
     const llm = h.ctx.get('llm');
     const responses = {
       'feiyu-notes-judge': 'yes 私密标记-理由',
-      'feiyu-notes-consolidate': '{"skip":false,"forget":["d_test_01"],"diary":{"text":"私密标记-新日记","summary":"已有","salience":0.8}}',
-      'feiyu-notes-summary': '{"items":[{"id":"d_test_02","summary":"补全"},{"id":"d_test_01","summary":"不能覆盖"}]}',
+      'feiyu-notes-consolidate': '{"skip":false,"forget":["d_test_01"],"diary":{"text":"私密标记-新日记","summary":"新日记","salience":0.8}}',
+      'feiyu-notes-summary': '{"items":[{"id":"d_test_02","summary":"小说"},{"id":"d_test_01","summary":"不能覆盖"}]}',
       'feiyu-notes-recall': '{"ids":["d_test_01"]}',
     };
     llm.stream = async function* ({ purpose }) {
@@ -2703,7 +2702,35 @@ test('host: 四类模型任务统计实际用量和耗时，日志不留输入�
     const restarted = (await seededHarness(home)).provided.get('feiyuMemory');
     const snap = await restarted.snapshot();
     assert.equal(snap.diary.find(e => e.id === 'd_test_01').summary, '私密标记-摘要');
-    assert.equal(snap.diary.find(e => e.id === 'd_test_02').summary, '补全');
+    assert.equal(snap.diary.find(e => e.id === 'd_test_02').summary, '小说');
+  }, { seed });
+});
+
+test('host: 补摘要逐篇核对原话，另一篇有相反归属也不能串用', async () => {
+  const seed = makeSeed();
+  seed.diary[0].text = '他看了木雕，说这些都是我自己刻的，他会收好。';
+  seed.diary[1].text = '我问起印章，他说是他自己刻的。';
+  await withHome(async home => {
+    const h = await seededHarness(home);
+    h.setJudgeReply('no');
+    const svc = h.provided.get('feiyuMemory');
+    const llm = h.ctx.get('llm');
+    const stream = llm.stream;
+    llm.stream = async function* (opts) {
+      if (opts.purpose !== 'feiyu-notes-summary') return yield* stream(opts);
+      yield { type: 'text-delta', text: JSON.stringify({ items: [
+        { id: 'd_test_01', summary: '木雕·他说是他自己刻的·他会收好' },
+        { id: 'd_test_02', summary: '印章·他说是他自己刻的' },
+      ] }) };
+    };
+    const agent = h.makeAgent('summary-roles');
+    h.emit('session/event', { id: agent.id }, userEvent('中午好'));
+    h.emit('agent/turn-stopping', { agent });
+    assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'done'));
+    const restarted = await seededHarness(home);
+    const { diary } = await restarted.provided.get('feiyuMemory').snapshot();
+    assert.equal(diary.find(e => e.id === 'd_test_01').summary, '木雕·他会收好');
+    assert.equal(diary.find(e => e.id === 'd_test_02').summary, '印章·他说是他自己刻的');
   }, { seed });
 });
 
@@ -2780,7 +2807,7 @@ test('host: 写入隔离 替换后旧摘要不串入同号同文条目，新轮�
     h.emit('session/event', { id: agent.id }, userEvent('又见面了', 2));
     h.emit('agent/turn-stopping', { agent });
     assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'done'));
-    assert.equal((await svc.snapshot()).diary[0].summary, '索引-d_summary');
+    assert.equal((await svc.snapshot()).diary[0].summary, '我和他在湖边看鸭子。');
   }, { seed });
 });
 
@@ -2874,7 +2901,7 @@ test('host: 摘要用独立的 2000 token 预算，截断缩批后完整补齐�
       assert.equal(opts.maxTokens, 2000);
       const ids = [...opts.messages[0].content[0].text.matchAll(/^(d_budget_\d+)$/gm)].map(m => m[1]);
       batches.push(ids);
-      yield { type: 'text-delta', text: JSON.stringify({ items: ids.map(id => ({ id, summary: `摘要-${id}` })) }) };
+      yield { type: 'text-delta', text: JSON.stringify({ items: ids.map(id => ({ id, summary: `日记${id.at(-1)}` })) }) };
       yield { type: 'usage', usage: { inputTokens: 10, outputTokens: batches.length === 1 ? 2000 : 20 } };
       yield { type: 'finish', reason: { kind: batches.length === 1 ? 'max-tokens' : 'stop' } };
     };
@@ -2885,7 +2912,7 @@ test('host: 摘要用独立的 2000 token 预算，截断缩批后完整补齐�
     assert.ok(await waitFor(async () => (await svc.snapshot()).diagnostics.summary?.state === 'done'));
     const snap = await svc.snapshot();
     assert.deepEqual(batches.map(ids => ids.length), [5, 2, 2, 1]);
-    assert.ok(snap.diary.every(e => e.summary === `摘要-${e.id}`));
+    assert.ok(snap.diary.every(e => e.summary === `日记${e.id.at(-1)}`));
     assert.equal(snap.diagnostics.summary.lastReason, 'truncated');
     assert.equal(snap.diagnostics.tasks.summary.calls, 4);
     assert.equal(snap.diagnostics.tasks.summary.succeeded, 3);
@@ -2919,7 +2946,7 @@ for (const failure of ['invalid_json', 'stream_error']) test(`host: 摘要单篇
       batches.push(ids);
       if (ids.includes('d_bad') && failure === 'stream_error') throw new Error('虚构单篇异常');
       if (ids.includes('d_bad')) yield { type: 'text-delta', text: 'invalid JSON' };
-      else yield { type: 'text-delta', text: '{"items":[{"id":"d_good","summary":"有效摘要"}]}' };
+      else yield { type: 'text-delta', text: '{"items":[{"id":"d_good","summary":"正文1"}]}' };
       yield { type: 'finish', reason: 'stop' };
     };
     const agent = h.makeAgent('summary-skip');
@@ -2932,7 +2959,7 @@ for (const failure of ['invalid_json', 'stream_error']) test(`host: 摘要单篇
     const snap = await svc.snapshot();
     assert.deepEqual(batches, [['d_bad', 'd_good'], ['d_bad'], ['d_bad'], ['d_good']]);
     assert.ok(!snap.diary.find(e => e.id === 'd_bad').summary);
-    assert.equal(snap.diary.find(e => e.id === 'd_good').summary, '有效摘要');
+    assert.equal(snap.diary.find(e => e.id === 'd_good').summary, '正文1');
     assert.equal(snap.diagnostics.summary.reason, failure);
     assert.deepEqual(snap.diagnostics.summary.failed, [{ ...entryRef(seed.diary[0]), attempts: 2, reason: failure }]);
     chat(2);
@@ -3011,7 +3038,7 @@ test('host: 摘要超时跨任务累计三次后冷却，即时重启仍限流�
     assert.ok(await waitFor(async () => (await nextSvc.snapshot()).diagnostics.summary?.state === 'done'));
     const recovered = await nextSvc.snapshot();
     assert.equal(restarted.getSummaryCalls(), 1);
-    assert.equal(recovered.diary[0].summary, '索引-d_failure');
+    assert.equal(recovered.diary[0].summary, '虚构正文');
     assert.equal(recovered.diagnostics.summary.failures, 0);
     assert.equal(recovered.diagnostics.summary.lastReason, 'timeout');
     assert.equal(recovered.diagnostics.tasks.summary.calls, 4);
@@ -3107,7 +3134,7 @@ test('host: 摘要恢复中断时的缩批状态，从未完成条目继续', as
     const snap = await svc.snapshot();
     assert.equal(h.getSummaryCalls(), 1);
     assert.equal(snap.diary.find(e => e.id === seed.diary[0].id).summary, '已完成的摘要');
-    assert.equal(snap.diary.find(e => e.id === seed.diary[1].id).summary, `索引-${seed.diary[1].id}`);
+    assert.equal(snap.diary.find(e => e.id === seed.diary[1].id).summary, seed.diary[1].text.slice(0, 12));
     assert.equal(snap.diagnostics.tasks.summary.calls, 5);
     assert.equal(snap.diagnostics.summary.lastReason, 'truncated');
   }, { seed });
@@ -3452,7 +3479,7 @@ test('host: 删除当月最后一条后同日再记，重新加载只读到新�
     const agent = h.makeAgent('rewrite');
     h.emit('agent/created', { agent });
     const record = async (seq, text) => {
-      h.setReply(JSON.stringify({ skip: false, diary: { text, summary: `索引${seq}`, salience: 0.7 } }));
+      h.setReply(JSON.stringify({ skip: false, diary: { text, summary: seq === 1 ? '湖边' : '爬山', salience: 0.7 } }));
       h.emit('session/event', { id: agent.id }, userEvent(text, seq));
       h.emit('agent/turn-stopping', { agent });
       return (await svc.snapshot()).diary[0];
@@ -3463,7 +3490,7 @@ test('host: 删除当月最后一条后同日再记，重新加载只读到新�
     assert.notEqual(second.id, first.id);
     const restarted = await seededHarness(home);
     const snap = await restarted.provided.get('feiyuMemory').snapshot();
-    assert.deepEqual(snap.diary.map(e => [e.id, e.text, e.summary]), [[second.id, '他改主意去爬山了。', '索引2']]);
+    assert.deepEqual(snap.diary.map(e => [e.id, e.text, e.summary]), [[second.id, '他改主意去爬山了。', '爬山']]);
   });
 });
 

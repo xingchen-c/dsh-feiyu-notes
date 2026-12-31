@@ -99,36 +99,29 @@ reflection 是第一人称试探性的一句话，单行 1~100 字，不是用�
 可以只写：我问修好了卖不卖。他要留着那台旧收音机，说开机那声响还跟小时候一样。
 反例：「他一向很念旧。」他只说了这台收音机。`;
 
-/**
- * 写 summary 用的提示词。
- *
- * —— 为什么单独一次请求，不跟着固化一起写 ——
- *
- * 两个东西要的正好相反：正文要具体、有现场、别堆词；summary 要密、别名全、别带修辞。
- * 同一个请求里写两样，会互相串味 —— 而"为了检索塞词"的痕迹一旦进正文，
- * 正好是这一整轮在拔的那种东西。
- *
- * —— 为什么 summary 必须是"人话"，不是关键词堆 ——
- *
- * 关键词堆只能靠字面重合来挑，那就退化成 BM25 了。
- * summary 要装的是"意思" —— 因为挑它的是模型，不是倒排表。
- *
- * —— summary 永远不进鱼的上下文 ——
- *
- * 它只给"挑"那一步看。鱼看到的永远只有正文。
- */
+// 单独摘索引，避免写日记时为了检索在正文里堆词。
 export const SUMMARY_SYSTEM = `你在给日记写索引。不是摘要，是"以后靠什么词能摸到这一条"。
 
-给你几条日记正文，每条前面有 id。给每一条写一句总结，十几二十字。
+每篇日记前面有 id。逐篇摘取几个短语，用「·」分隔，合计十几二十字。
 
-- 写他平时怎么叫那件东西。有别的叫法（简称、原作名、梗称）就都写上
-- 写事件里最硬的那几个词：人名、作品名、地名、数字、专有名词
-- 不带修辞，不写"我"，不写心情，不写"关于某某的讨论"
-- 正文里没有的东西别编
+- 每段必须是本篇的连续原文，别编、别改写、别从其他篇借词
+- 优先摘人名、作品名、地名、数字和专有名词。正文里怎么叫就怎么摘，有多种叫法可以都留
+- 叙述中的「我」是写日记的人，引号里的「我」属于说话人。谁说、谁做、谁否定，连同主语和否定词一起摘，不要拆开重组
+- 分不清归属就只摘事物名。例如「他看了风筝，说是我做的」可摘「风筝·我做的」
 
 只输出 JSON，不要解释，不要围栏：
 
-{"items":[{"id":"d_20261028_1","summary":"边缘行者2·赛博朋克续集·导演换五十岚海·他嫌洗白"}]}`;
+{"items":[{"id":"d_20261028_1","summary":"风筝·我做的"}]}`;
+
+// 模型可能把「我做的」改写成「他做的」。只接受本篇能逐段对上的索引。
+export function groundedSummary(text, summary) {
+  if (typeof summary !== 'string') return '';
+  const source = text.replace(/\s+/g, ' ');
+  return summary.replace(/\s+/g, ' ').split('·')
+    .map(part => part.trim())
+    .filter(part => part && source.includes(part))
+    .join('·').slice(0, 80);
+}
 
 /**
  * 组装「写 summary」的请求。
@@ -709,10 +702,7 @@ export function applyConsolidation(archive, rawParsed, context = {}, options = {
         date: localDiaryDate(now),
         text,
         ...(link ? { link } : {}),
-        // summary 由**另一次请求**写（见 SUMMARY_SYSTEM），这里只占位。
-        // 为什么不在这里一起写：正文要"具体、不堆词"，summary 要"密、别名全"，
-        // 两个目标相反，同一个请求里会互相污染。
-        summary: !appendText && newText === fresh && typeof rawDiary?.summary === 'string' ? rawDiary.summary.trim().slice(0, 80) : '',
+        summary: !appendText && newText === fresh ? groundedSummary(text, rawDiary?.summary) : '',
         // tags（给这条日记贴分类）**2026-10-27 停止产出** ——
         // 「这事属于哪一类」是判断，不是记录。字段留着（老数据还在），只写空数组。
         tags: [],
